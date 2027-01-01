@@ -194,26 +194,50 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     EXPECT_NEAR(vx, 960, 1);
     EXPECT_NEAR(vy, 540, 1);
 
-    // Single tap -> kMouseLeft + synthetic kConfirm (bit 2) on Frame N,
-    // followed by InputGetUp on Frame N+1, then idle.
+    // Instant tap (DOWN + UP before 2 hover frames) settles 2 frames at the touch cursor so FVP's
+    // quick-bar watcher can latch hover (G[124]=True), then fires kMouseLeft + kConfirm on Frame 2,
+    // followed by InputGetUp on Frame 3, then idle.
     constexpr uint32_t kConfirmMask = we::InputBitMask(we::InputBit::kConfirm);
     constexpr uint32_t kCancelMask = we::InputBitMask(we::InputBit::kCancel);
     input.OnTouchDown(0, 1200.0f, 540.0f, 1, 1000);
     input.OnTouchUp(0, 1202.0f, 541.0f, 0, 1080);
-    input.BeginFrame(1080);
+    for (int settle = 0; settle < 2; ++settle) {
+        input.BeginFrame(1080 + settle * 16);
+        EXPECT_EQ(input.InputGetDown(), 0U);
+        EXPECT_TRUE(input.HasPendingInput());
+        EXPECT_EQ(input.NextWakeupMs(1080 + settle * 16), 0);
+        input.EndFrame();
+    }
+    input.BeginFrame(1112);
     EXPECT_NE(input.InputGetDown() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
     EXPECT_NE(input.InputGetDown() & kConfirmMask, 0U);
     EXPECT_EQ(input.InputGetUp(), 0U);
     EXPECT_TRUE(input.HasPendingInput());
-    EXPECT_EQ(input.NextWakeupMs(1080), 0);
+    EXPECT_EQ(input.NextWakeupMs(1112), 0);
     input.EndFrame();
 
-    input.BeginFrame(1096);
+    input.BeginFrame(1128);
     EXPECT_EQ(input.InputGetDown(), 0U);
     EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
     EXPECT_NE(input.InputGetUp() & kConfirmMask, 0U);
     EXPECT_FALSE(input.HasPendingInput());
-    EXPECT_EQ(input.NextWakeupMs(1096), -1);
+    EXPECT_EQ(input.NextWakeupMs(1128), -1);
+    input.EndFrame();
+
+    // Realistic tap (2+ frames elapsed while finger is down) fires kMouseLeft immediately on UP!
+    input.OnTouchDown(0, 1200.0f, 540.0f, 1, 1500);
+    EXPECT_TRUE(input.HasPendingInput());
+    input.BeginFrame(1500);
+    input.EndFrame();
+    input.BeginFrame(1516);
+    input.EndFrame();
+    input.OnTouchUp(0, 1200.0f, 540.0f, 0, 1560);
+    input.BeginFrame(1560);
+    EXPECT_NE(input.InputGetDown() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
+    EXPECT_NE(input.InputGetDown() & kConfirmMask, 0U);
+    input.EndFrame();
+    input.BeginFrame(1576);
+    EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
     input.EndFrame();
 
     // Two-finger tap -> kMouseRight + synthetic kCancel (bit 3) + Frame N+1 InputGetUp
@@ -267,6 +291,10 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
 
     // Long press (>= 250ms) -> holds kCtrl skip until release
     input.OnTouchDown(0, 1200.0f, 540.0f, 1, 5000);
+    input.BeginFrame(5000);
+    input.EndFrame();
+    input.BeginFrame(5016);
+    input.EndFrame();
     EXPECT_GT(input.NextWakeupMs(5100), 0);
     input.BeginFrame(5260);
     EXPECT_NE(input.InputGetState() & we::InputBitMask(we::InputBit::kCtrl), 0U);

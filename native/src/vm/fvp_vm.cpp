@@ -107,6 +107,7 @@ StatusCode FvpVm::Reset() {
     text_skip_masks_.fill(0);
     text_uses_system_speed_.fill(false);
     history_.clear();
+    history_entry_open_ = false;
     pending_save_.reset();
     pending_save_title_cp932_.clear();
     pending_save_comment_cp932_.clear();

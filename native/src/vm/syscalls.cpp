@@ -920,21 +920,66 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         }
         case SyscallOp::kHistoryGet: {
-            const int32_t idx = AsInt(a[0]);
-            const int32_t field = AsInt(a[1]);
-            const auto it = history_.find(idx);
-            if (it != history_.end()) {
-                const auto fit = it->second.fields.find(field);
-                if (fit != it->second.fields.end()) {
-                    t.temp = fit->second;
-                }
+            // Verified in WhiteEternity.hcb (0x05fa06, 0x09eeb6, 0x0a01be..0x0a01d2) &
+            // AstralAirFinale.hcb (0x075ebc, 0x0bd0ad, 0x0be3b5..0x0be3c9):
+            //   HistoryGet(Null, Null)   -> returns total entry count (Int)
+            //   HistoryGet(field, index) -> field 0=name, 1=text, 2=voice; index 0=newest!
+            if (a[0].tag == static_cast<uint8_t>(ValueTag::kNull) &&
+                a[1].tag == static_cast<uint8_t>(ValueTag::kNull)) {
+                t.temp = MakeInt(static_cast<int32_t>(history_.size()));
+                return;
+            }
+            const int32_t field = AsInt(a[0]);
+            const int32_t idx = AsInt(a[1]);
+            if (field < 0 || field >= 3 || idx < 0 ||
+                std::cmp_greater_equal(idx, history_.size())) {
+                t.temp = MakeNull();
+                return;
+            }
+            const auto& opt = history_[static_cast<size_t>(idx)].fields[static_cast<size_t>(field)];
+            if (opt.has_value()) {
+                t.temp = AllocDynString(*opt);
+            } else if (field == 0 || field == 1) {
+                // Backlog checks `HistoryGet(0, idx) != ""` to decide whether to show nameplate.
+                t.temp = AllocDynString(std::string{});
+            } else {
+                // Backlog checks `HistoryGet(2, idx) != Null` to decide whether to show voice icon.
+                t.temp = MakeNull();
             }
             return;
         }
         case SyscallOp::kHistorySet: {
+            // Verified in WhiteEternity.hcb (0x05c3ec..0x05c3fc, 0x05c932) & AstralAirFinale.hcb
+            // (0x0728a2..0x0728b2, 0x072de8):
+            //   HistorySet(Null, Null)     -> commits/closes current entry so next line pushes new
+            //   HistorySet(0, speaker_str) -> speaker name of newest entry (index 0)
+            //   HistorySet(1, text_str)    -> dialogue body of newest entry (index 0)
+            //   HistorySet(2, voice_str)   -> voice key (or Null) of newest entry (index 0)
+            if (a[0].tag == static_cast<uint8_t>(ValueTag::kNull) &&
+                a[1].tag == static_cast<uint8_t>(ValueTag::kNull)) {
+                history_entry_open_ = false;
+                return;
+            }
             const int32_t field = AsInt(a[0]);
-            // Push / record field on current history head (index 0)
-            history_[0].fields[field] = a[1];
+            if (field < 0 || field >= 3) {
+                return;
+            }
+            if (!history_entry_open_ || history_.empty() ||
+                (field == 0 && history_.front().field_set[0])) {
+                history_.emplace_front();
+                if (history_.size() > kMaxHistoryEntries) {
+                    history_.pop_back();
+                }
+                history_entry_open_ = true;
+            }
+            auto& entry = history_.front();
+            const auto vtag = static_cast<ValueTag>(a[1].tag);
+            if (vtag == ValueTag::kConstStr || vtag == ValueTag::kDynStr) {
+                entry.fields[static_cast<size_t>(field)] = ResolveRawString(a[1]);
+            } else {
+                entry.fields[static_cast<size_t>(field)].reset();
+            }
+            entry.field_set[static_cast<size_t>(field)] = true;
             return;
         }
 

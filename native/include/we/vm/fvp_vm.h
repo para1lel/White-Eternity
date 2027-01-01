@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <random>
 #include <string>
@@ -34,7 +35,10 @@ struct VmStats {
 };
 
 struct HistoryEntry {
-    std::unordered_map<int32_t, RawFvpValue> fields;
+    // Field 0 = speaker name (raw CP932), Field 1 = dialogue text (raw CP932),
+    // Field 2 = voice key (raw CP932; nullopt if unvoiced).
+    std::array<std::optional<std::string>, 3> fields{};
+    std::array<bool, 3> field_set{};
 };
 
 class FvpVm {
@@ -326,8 +330,10 @@ class FvpVm {
     std::array<uint8_t, kMaxTextBuffers> text_skip_masks_{};
     std::array<bool, kMaxTextBuffers> text_uses_system_speed_{};
 
-    // Backlog history ring buffer & save slot staging
-    std::unordered_map<int32_t, HistoryEntry> history_;
+    // Backlog history ring buffer (index 0 = newest, capped at 200) & save slot staging
+    static constexpr size_t kMaxHistoryEntries = 200;
+    std::deque<HistoryEntry> history_;
+    bool history_entry_open_ = false;
     std::optional<SlotSaveData> pending_save_;
     std::string pending_save_title_cp932_;
     std::string pending_save_comment_cp932_;

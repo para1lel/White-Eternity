@@ -84,6 +84,8 @@ void InputBackend::OnTouchDown(int32_t pointer_id, float phys_x, float phys_y,
     swipe_consumed_ = false;
     long_press_active_ = false;
     two_finger_seen_ = false;
+    pending_tap_click_ = false;
+    hover_frames_at_touch_ = 0;
 }
 
 void InputBackend::OnTouchMove(int32_t pointer_id, float phys_x, float phys_y,
@@ -152,7 +154,11 @@ void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
         const bool is_tap =
             !moved_beyond_slop_ && !swipe_consumed_ && (time_ms - down_time_ms_) < kLongPressMs;
         if (is_tap) {
-            pending_pulse_mask_ |= InputBitMask(InputBit::kMouseLeft);
+            if (hover_frames_at_touch_ >= kTapHoverSettleFrames) {
+                pending_pulse_mask_ |= InputBitMask(InputBit::kMouseLeft);
+            } else {
+                pending_tap_click_ = true;
+            }
         }
         primary_down_ = false;
         primary_id_ = -1;
@@ -169,6 +175,8 @@ void InputBackend::OnTouchCancel() noexcept {
     primary_id_ = -1;
     two_finger_seen_ = false;
     swipe_consumed_ = false;
+    pending_tap_click_ = false;
+    hover_frames_at_touch_ = 0;
 }
 
 void InputBackend::OnBackPressed() noexcept {
@@ -196,6 +204,18 @@ void InputBackend::BeginFrame(int64_t now_ms) noexcept {
         !long_press_active_ && (now_ms - down_time_ms_) >= kLongPressMs) {
         long_press_active_ = true;
         held_mask_ |= InputBitMask(InputBit::kCtrl);
+    }
+
+    // Ensure at least kTapHoverSettleFrames VM frames run at the touch cursor position so FVP's
+    // quick-bar watcher thread can reveal the bar (G[151]=True) and latch button hover
+    // (G[124]=True) before kMouseLeft/kConfirm fires (preventing Settings/Menu taps from advancing
+    // dialogue).
+    if (pending_tap_click_ && hover_frames_at_touch_ >= kTapHoverSettleFrames) {
+        pending_pulse_mask_ |= InputBitMask(InputBit::kMouseLeft);
+        pending_tap_click_ = false;
+    }
+    if ((primary_down_ || pending_tap_click_) && hover_frames_at_touch_ < kTapHoverSettleFrames) {
+        ++hover_frames_at_touch_;
     }
 
     auto apply_fvp_synthetic_bits = [this](uint32_t mask) noexcept {
@@ -241,13 +261,15 @@ void InputBackend::EndFrame() noexcept {
 bool InputBackend::HasPendingInput() const noexcept {
     std::scoped_lock lock(mutex_);
     return pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0 ||
-           prev_state_mask_ != 0;
+           prev_state_mask_ != 0 || pending_tap_click_ ||
+           (primary_down_ && hover_frames_at_touch_ < kTapHoverSettleFrames);
 }
 
 int32_t InputBackend::NextWakeupMs(int64_t now_ms) const noexcept {
     std::scoped_lock lock(mutex_);
     if (pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0 ||
-        prev_state_mask_ != 0) {
+        prev_state_mask_ != 0 || pending_tap_click_ ||
+        (primary_down_ && hover_frames_at_touch_ < kTapHoverSettleFrames)) {
         return 0;
     }
     if (primary_down_ && !moved_beyond_slop_ && !swipe_consumed_ && !two_finger_seen_ &&
@@ -268,6 +290,7 @@ void InputBackend::InputFlash() {
     frame_repeat_ = 0;
     frame_wheel_ = 0;
     prev_state_mask_ = 0;
+    pending_tap_click_ = false;
 }
 
 bool InputBackend::InputGetCursIn() const {

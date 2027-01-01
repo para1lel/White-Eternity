@@ -59,6 +59,7 @@ class InputBackend final : public IInputBackend {
 
    private:
     static constexpr int64_t kLongPressMs = 250;
+    static constexpr int32_t kTapHoverSettleFrames = 2;
     static constexpr float kSwipeThresholdPx = 60.0f;
     static constexpr float kTapSlopPx = 28.0f;
 
@@ -101,6 +102,8 @@ class InputBackend final : public IInputBackend {
     bool swipe_consumed_ = false;
     bool long_press_active_ = false;
     bool two_finger_seen_ = false;
+    bool pending_tap_click_ = false;
+    int32_t hover_frames_at_touch_ = 0;
 };
 
 }  // namespace we

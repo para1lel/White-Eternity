@@ -1607,5 +1607,196 @@ TEST(FvpVmTest, TextTestReadBitsetAndReadOnlySkipStopsAtUnreadBaseAndFd) {
     }
 }
 
+TEST(FvpVmTest, BacklogHistoryRingBufferAndQuickBarHoverBlocksDialogueAdvance) {
+    // Part 1: Backlog HistorySet / HistoryGet across 5 dialogue lines (including unvoiced
+    // narration with speaker=Null, voice=Null), matching WhiteEternity.hcb 0x05c3ec..0x05c932
+    // & 0x09eeb6..0x0a023b!
+    // Syscalls: 0=HistorySet(2), 1=HistoryGet(2), 2=TextPrint(2)
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    auto push_str = [&](const std::string& s) {
+        code.push_back(0x0e);
+        code.push_back(static_cast<uint8_t>(s.size() + 1u));
+        code.insert(code.end(), s.begin(), s.end());
+        code.push_back('\0');
+    };
+    code.insert(code.end(), {0x01, 0, 0});  // initstack 0, 0
+
+    // Push 5 lines: lines 1..4 voiced with speaker; line 5 narration (Null speaker, Null voice)
+    for (int i = 1; i <= 5; ++i) {
+        code.insert(code.end(), {0x0c, 0});
+        if (i == 5) {
+            code.push_back(0x08);  // Null speaker (narration)
+        } else {
+            push_str("Speaker" + std::to_string(i));
+        }
+        push_sc(0);  // HistorySet(0, speaker)
+
+        code.insert(code.end(), {0x0c, 1});
+        push_str("Line" + std::to_string(i));
+        push_sc(0);  // HistorySet(1, text)
+
+        code.insert(code.end(), {0x0c, 2});
+        if (i == 5) {
+            code.push_back(0x08);  // Null voice
+        } else {
+            push_str("v00" + std::to_string(i));
+        }
+        push_sc(0);  // HistorySet(2, voice)
+
+        if (i < 5) {
+            // Commit entry at end of line (WhiteEternity.hcb 0x05c932: HistorySet(Null, Null))
+            code.insert(code.end(), {0x08, 0x08});
+            push_sc(0);
+        }
+    }
+
+    // G[0] = HistoryGet(Null, Null) -> count (5)
+    code.insert(code.end(), {0x08, 0x08});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x15, 0, 0});
+
+    // Read all 5 entries newest-first (idx 0..4) into TextPrint(20+idx, text) & globals
+    for (uint8_t idx = 0; idx < 5; ++idx) {
+        // TextPrint(20 + idx, HistoryGet(1, idx))
+        code.insert(code.end(), {0x0c, static_cast<uint8_t>(20 + idx)});
+        code.insert(code.end(), {0x0c, 1, 0x0c, idx});
+        push_sc(1);
+        code.push_back(0x14);  // PUSHTEMP
+        push_sc(2);            // TextPrint
+    }
+    // Check newest (idx 0 = narration): G[1] = HistoryGet(0, 0) (""), G[2] = HistoryGet(2, 0)
+    // (Null)
+    code.insert(code.end(), {0x0c, 0, 0x0c, 0});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x15, 1, 0});
+    code.insert(code.end(), {0x0c, 2, 0x0c, 0});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x15, 2, 0});
+    // Check oldest (idx 4 = Line 1): G[3] = HistoryGet(0, 4) ("Speaker1"), G[4] = HistoryGet(2, 4)
+    code.insert(code.end(), {0x0c, 0, 0x0c, 4});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x15, 3, 0});
+    code.insert(code.end(), {0x0c, 2, 0x0c, 4});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x15, 4, 0});
+    code.push_back(0x04);
+
+    const auto bin =
+        BuildSyntheticHcb(code, 4, {{2, "HistorySet"}, {2, "HistoryGet"}, {2, "TextPrint"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockRenderBackend render;
+    FvpVm vm(&prog, VmBackends{.render = &render});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+    (void)vm.StepFrame(16);
+
+    EXPECT_EQ(vm.GetGlobalInt(0), 5);
+    EXPECT_EQ(vm.ResolveRawString(vm.GetGlobal(1)), "");
+    EXPECT_EQ(static_cast<ValueTag>(vm.GetGlobal(2).tag), ValueTag::kNull);
+    EXPECT_EQ(vm.ResolveRawString(vm.GetGlobal(3)), "Speaker1");
+    EXPECT_EQ(vm.ResolveRawString(vm.GetGlobal(4)), "v001");
+    ASSERT_EQ(render.printed_texts.size(), 5u);
+    EXPECT_EQ(render.printed_texts[0], std::make_pair(20, std::string("Line5")));
+    EXPECT_EQ(render.printed_texts[1], std::make_pair(21, std::string("Line4")));
+    EXPECT_EQ(render.printed_texts[2], std::make_pair(22, std::string("Line3")));
+    EXPECT_EQ(render.printed_texts[3], std::make_pair(23, std::string("Line2")));
+    EXPECT_EQ(render.printed_texts[4], std::make_pair(24, std::string("Line1")));
+
+    // Part 2: Verify two-thread Quick-Bar Settings tap (WhiteEternity.hcb 0x05d04f + 0x08d802):
+    //   tid 0 (dialogue): if (InputGetDown & kConfirm && G[12] == Null) G[11] = 1 (advanced!)
+    //   tid 1 (watcher):  if (PrimHit(73, true)) { G[12] = True; if (InputGetDown & kConfirm) G[10]
+    //   = 1; } With 1+ hover frame before kConfirm fires (InputBackend hover settle), Settings
+    //   opens (G[10] == 1) and dialogue does NOT advance (G[11] == 0)!
+    std::vector<uint8_t> qb;
+    auto push_sc2 = [&](uint16_t id) {
+        qb.push_back(0x03);
+        qb.push_back(static_cast<uint8_t>(id & 0xFFu));
+        qb.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    auto push_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            qb.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    auto patch_u32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            qb[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        }
+    };
+
+    // Syscalls: 0=ThreadStart(2), 1=ThreadNext(0), 2=InputGetDown(0), 3=PrimHit(2)
+    qb.insert(qb.end(), {0x01, 0, 0});
+    qb.insert(qb.end(), {0x0c, 1, 0x0a});
+    const size_t w_patch = qb.size();
+    push_u32(0);
+    push_sc2(0);  // ThreadStart(1, watcher_pc)
+
+    const uint32_t dlg_loop = static_cast<uint32_t>(4u + qb.size());
+    push_sc2(2);                                           // InputGetDown()
+    qb.insert(qb.end(), {0x14, 0x0c, 2, 0x1f});            // BITTEST kConfirm (bit 2)
+    qb.insert(qb.end(), {0x0f, 12, 0, 0x08, 0x22, 0x20});  // && (G[12] == Null)
+    qb.push_back(0x07);
+    const size_t dlg_skip = qb.size();
+    push_u32(0);
+    qb.insert(qb.end(), {0x0c, 1, 0x15, 11, 0});  // G[11] = 1 (dialogue advanced!)
+    patch_u32(dlg_skip, static_cast<uint32_t>(4u + qb.size()));
+    push_sc2(1);  // ThreadNext()
+    qb.push_back(0x06);
+    push_u32(dlg_loop);
+
+    // Watcher thread (tid 1):
+    patch_u32(w_patch, static_cast<uint32_t>(4u + qb.size()));
+    qb.insert(qb.end(), {0x01, 0, 0});
+    const uint32_t w_loop = static_cast<uint32_t>(4u + qb.size());
+    qb.insert(qb.end(), {0x0c, 73, 0x09});  // PrimHit(73, true)
+    push_sc2(3);
+    qb.insert(qb.end(), {0x14, 0x07});
+    const size_t w_miss = qb.size();
+    push_u32(0);
+    qb.insert(qb.end(), {0x09, 0x15, 12, 0});  // G[12] = Bool(true) (hover blocks dialogue!)
+    push_sc2(2);
+    qb.insert(qb.end(), {0x14, 0x0c, 2, 0x1f, 0x07});
+    const size_t w_noclick = qb.size();
+    push_u32(0);
+    qb.insert(qb.end(), {0x0c, 1, 0x15, 10, 0});  // G[10] = 1 (Settings opened!)
+    patch_u32(w_miss, static_cast<uint32_t>(4u + qb.size()));
+    patch_u32(w_noclick, static_cast<uint32_t>(4u + qb.size()));
+    push_sc2(1);  // ThreadNext()
+    qb.push_back(0x06);
+    push_u32(w_loop);
+
+    const auto qb_bin = BuildSyntheticHcb(
+        qb, 4, {{2, "ThreadStart"}, {0, "ThreadNext"}, {0, "InputGetDown"}, {2, "PrimHit"}});
+    HcbProgram qb_prog;
+    ASSERT_EQ(HcbLoader::Parse(qb_bin, qb_prog), StatusCode::kOk);
+
+    MockRenderBackend qb_render;
+    MockInputBackend qb_input;
+    qb_render.prim_hit_result = true;
+
+    FvpVm qb_vm(&qb_prog, VmBackends{.render = &qb_render, .input = &qb_input});
+    ASSERT_EQ(qb_vm.Reset(), StatusCode::kOk);
+
+    // Frame 1 (hover settle frame): cursor moved onto Settings prim 73, kConfirm NOT fired yet.
+    qb_input.down = 0;
+    ASSERT_TRUE(qb_vm.StepFrame(16));
+    EXPECT_EQ(qb_vm.GetGlobalInt(10), 0);
+    EXPECT_EQ(qb_vm.GetGlobalInt(11), 0);
+    EXPECT_TRUE(FvpVm::IsTruthy(qb_vm.GetGlobal(12)));
+
+    // Frame 2 (click frame): kConfirm fires -> Settings opens (G[10]==1), dialogue stays
+    // (G[11]==0)!
+    qb_input.down = InputBitMask(InputBit::kConfirm) | InputBitMask(InputBit::kMouseLeft);
+    ASSERT_TRUE(qb_vm.StepFrame(16));
+    EXPECT_EQ(qb_vm.GetGlobalInt(10), 1);
+    EXPECT_EQ(qb_vm.GetGlobalInt(11), 0);
+}
+
 }  // namespace
 }  // namespace we::vm
