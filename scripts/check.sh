@@ -15,8 +15,13 @@ cmake -S native -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWE_BUILD_TESTS
 cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 
-echo "==> [3/5] clang-tidy check (host C++20 core)"
-mapfile -t CORE_SRCS < <(find native/src -maxdepth 1 -type f -name '*.cpp' ! -name 'android_main.cpp' | sort)
+echo "==> [3/5] clang-tidy check (all host C++20 sources under native/src/)"
+mapfile -t CORE_SRCS < <(
+  find native/src -type f -name '*.cpp' \
+    ! -name 'android_main.cpp' \
+    ! -name 'gles_renderer.cpp' \
+    ! -name 'oboe_driver.cpp' | sort
+)
 if [ "${#CORE_SRCS[@]}" -gt 0 ]; then
   clang-tidy -p build-host "${CORE_SRCS[@]}"
 fi

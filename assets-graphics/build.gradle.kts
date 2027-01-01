@@ -6,10 +6,14 @@ plugins {
 
 val keystoreProps =
     Properties().apply {
-        val f = rootProject.file("keystore.properties")
-        if (f.exists()) {
-            f.inputStream().use { load(it) }
-        }
+        val candidates =
+            listOf(
+                file(
+                    "${System.getProperty("user.home")}/.config/white-eternity/keystore.properties",
+                ),
+                rootProject.file("keystore.properties"),
+            )
+        candidates.firstOrNull { it.exists() }?.inputStream()?.use { load(it) }
     }
 
 android {

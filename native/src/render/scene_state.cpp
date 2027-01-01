@@ -1,0 +1,1335 @@
+#include "we/render/scene_state.h"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+
+#include "we/render/gles_renderer.h"
+
+namespace we {
+
+namespace {
+
+constexpr int kMaxHierarchyDepth = 32;
+
+uint32_t XorShift32(uint32_t& state) noexcept {
+    uint32_t x = state;
+    x ^= x << 13U;
+    x ^= x >> 17U;
+    x ^= x << 5U;
+    state = x;
+    return x;
+}
+
+float RandUnit(uint32_t& state) noexcept {
+    return static_cast<float>(XorShift32(state) & 0x00FFFFFFU) / 16777216.0F;
+}
+
+}  // namespace
+
+ViewportFit ComputeAspectFitViewport(int32_t surface_w, int32_t surface_h, int32_t virtual_w,
+                                     int32_t virtual_h) noexcept {
+    ViewportFit fit{};
+    if (surface_w <= 0 || surface_h <= 0 || virtual_w <= 0 || virtual_h <= 0) {
+        return fit;
+    }
+    const double target_aspect = static_cast<double>(virtual_w) / static_cast<double>(virtual_h);
+    const double screen_aspect = static_cast<double>(surface_w) / static_cast<double>(surface_h);
+    if (screen_aspect > target_aspect) {
+        // Wider screen (e.g. Xiaomi 20:9) -> pillarbox left/right
+        fit.height = surface_h;
+        fit.width =
+            static_cast<int32_t>(std::lround(static_cast<double>(surface_h) * target_aspect));
+        fit.x = (surface_w - fit.width) / 2;
+        fit.y = 0;
+    } else {
+        // Taller screen (e.g. 4:3 tablet) -> letterbox top/bottom
+        fit.width = surface_w;
+        fit.height =
+            static_cast<int32_t>(std::lround(static_cast<double>(surface_w) / target_aspect));
+        fit.x = 0;
+        fit.y = (surface_h - fit.height) / 2;
+    }
+    return fit;
+}
+
+SceneState::SceneState(const LayeredVfs* vfs, size_t image_cache_bytes)
+    : vfs_(vfs), image_cache_(image_cache_bytes), prims_(kMaxPrimitives) {
+    palette_[0] = ColorRgba{.r = 255, .g = 255, .b = 255, .a = 255};
+    palette_[1] = ColorRgba{.r = 0, .g = 0, .b = 0, .a = 255};
+}
+
+void SceneState::SetVideoFrameActive(bool active) noexcept {
+    if (video_active_ != active) {
+        video_active_ = active;
+        dirty_ = true;
+    }
+}
+
+const Primitive* SceneState::GetPrimitive(int32_t prim_id) const noexcept {
+    if (!ValidPrim(prim_id)) {
+        return nullptr;
+    }
+    return &prims_[static_cast<size_t>(prim_id)];
+}
+
+const GraphSlot* SceneState::GetGraphSlot(int32_t slot) const noexcept {
+    auto it = graphs_.find(slot);
+    return it != graphs_.end() ? &it->second : nullptr;
+}
+
+const PartsSlot* SceneState::GetPartsSlot(int32_t slot) const noexcept {
+    auto it = parts_.find(slot);
+    return it != parts_.end() ? &it->second : nullptr;
+}
+
+float SceneState::ApplyEase(float t, int32_t ease) noexcept {
+    const float c = std::clamp(t, 0.0F, 1.0F);
+    switch (ease) {
+        case 1:  // Ease-in (quadratic)
+            return c * c;
+        case 2:  // Ease-out (quadratic)
+            return 1.0F - (1.0F - c) * (1.0F - c);
+        case 3:  // Ease-in-out (cosine)
+            return 0.5F - 0.5F * std::cos(c * std::numbers::pi_v<float>);
+        default:  // Linear
+            return c;
+    }
+}
+
+bool SceneState::StepChannel(MotionChannel& ch, int32_t dt_ms, float& out_a, float& out_b) {
+    if (!ch.active) {
+        return false;
+    }
+    if (dt_ms < 0 || ch.duration_ms <= 0) {
+        out_a = ch.to_a;
+        out_b = ch.to_b;
+        ch.active = false;
+        return true;
+    }
+    ch.elapsed_ms += dt_ms;
+    float t = static_cast<float>(ch.elapsed_ms) / static_cast<float>(ch.duration_ms);
+    if (t >= 1.0F) {
+        if (ch.loop == 1) {
+            ch.elapsed_ms %= ch.duration_ms;
+            t = static_cast<float>(ch.elapsed_ms) / static_cast<float>(ch.duration_ms);
+        } else if (ch.loop == 2) {
+            // Ping-pong
+            const int32_t period = ch.duration_ms * 2;
+            const int32_t mod = ch.elapsed_ms % period;
+            t = (mod <= ch.duration_ms)
+                    ? static_cast<float>(mod) / static_cast<float>(ch.duration_ms)
+                    : static_cast<float>(period - mod) / static_cast<float>(ch.duration_ms);
+        } else {
+            t = 1.0F;
+            ch.active = false;
+        }
+    }
+    const float e = ApplyEase(t, ch.ease);
+    out_a = ch.from_a + (ch.to_a - ch.from_a) * e;
+    out_b = ch.from_b + (ch.to_b - ch.from_b) * e;
+    return true;
+}
+
+void SceneState::TickAnimations(int32_t dt_ms) {
+    bool any_changed = false;
+
+    // 1. Primitive motions
+    for (size_t i = 1; i < prims_.size(); ++i) {
+        auto& p = prims_[i];
+        if (p.motion_paused) {
+            continue;
+        }
+        float a = 0.0F;
+        float b = 0.0F;
+        if (StepChannel(p.motion_alpha, dt_ms, a, b)) {
+            p.alpha = std::clamp(static_cast<int32_t>(std::lround(a)), 0, 255);
+            any_changed = true;
+        }
+        if (StepChannel(p.motion_move, dt_ms, a, b)) {
+            p.x = static_cast<int32_t>(std::lround(a));
+            p.y = static_cast<int32_t>(std::lround(b));
+            any_changed = true;
+        }
+        if (StepChannel(p.motion_rot, dt_ms, a, b)) {
+            p.rot_deg10 = static_cast<int32_t>(std::lround(a));
+            any_changed = true;
+        }
+        if (StepChannel(p.motion_scale, dt_ms, a, b)) {
+            p.scale_x_1000 = static_cast<int32_t>(std::lround(a));
+            p.scale_y_1000 = static_cast<int32_t>(std::lround(b));
+            any_changed = true;
+        }
+        if (StepChannel(p.motion_z, dt_ms, a, b)) {
+            p.z = static_cast<int32_t>(std::lround(a));
+            any_changed = true;
+        }
+        if (p.anim_active) {
+            if (dt_ms < 0) {
+                p.anim_active = false;
+            } else {
+                p.anim_elapsed_ms += dt_ms;
+            }
+            any_changed = true;
+        }
+    }
+
+    // 2. Parts frame crossfade motions
+    for (auto& [slot_id, ps] : parts_) {
+        if (!ps.motion_active || ps.motion_paused) {
+            continue;
+        }
+        if (dt_ms < 0 || ps.motion_duration_ms <= 0) {
+            ps.motion_active = false;
+            ps.prev_image.reset();
+        } else {
+            ps.motion_elapsed_ms += dt_ms;
+            if (ps.motion_elapsed_ms >= ps.motion_duration_ms) {
+                ps.motion_active = false;
+                ps.prev_image.reset();
+            }
+        }
+        any_changed = true;
+    }
+
+    // 3. Virtual 3D Camera motion
+    if (camera_.motion_active && !camera_.motion_paused) {
+        if (dt_ms < 0 || camera_.duration_ms <= 0) {
+            camera_.x = camera_.to_x;
+            camera_.y = camera_.to_y;
+            camera_.z = camera_.to_z;
+            camera_.motion_active = false;
+        } else {
+            camera_.elapsed_ms += dt_ms;
+            float t =
+                static_cast<float>(camera_.elapsed_ms) / static_cast<float>(camera_.duration_ms);
+            if (t >= 1.0F) {
+                t = 1.0F;
+                camera_.motion_active = false;
+            }
+            const float e = ApplyEase(t, camera_.ease);
+            camera_.x = camera_.from_x + (camera_.to_x - camera_.from_x) * e;
+            camera_.y = camera_.from_y + (camera_.to_y - camera_.from_y) * e;
+            camera_.z = camera_.from_z + (camera_.to_z - camera_.from_z) * e;
+        }
+        any_changed = true;
+    }
+
+    // 4. Dissolve transition
+    if (dissolve_.active) {
+        if (dt_ms < 0 || dissolve_.params.duration_ms <= 0) {
+            dissolve_.progress = 1.0F;
+            dissolve_.active = false;
+            dissolve_.snapshot_pending = false;
+            dissolve_.mask_image.reset();
+        } else {
+            dissolve_.elapsed_ms += dt_ms;
+            dissolve_.progress = std::clamp(static_cast<float>(dissolve_.elapsed_ms) /
+                                                static_cast<float>(dissolve_.params.duration_ms),
+                                            0.0F, 1.0F);
+            if (dissolve_.elapsed_ms >= dissolve_.params.duration_ms) {
+                dissolve_.active = false;
+                dissolve_.mask_image.reset();
+            }
+        }
+        any_changed = true;
+    }
+
+    // 5. Snow particle layers
+    const float dt_sec = (dt_ms > 0) ? (static_cast<float>(dt_ms) / 1000.0F) : 0.0F;
+    for (auto& layer : snow_) {
+        if (!layer.active) {
+            continue;
+        }
+        if (layer.fade_duration_ms > 0) {
+            layer.fade_elapsed_ms += std::max(0, dt_ms);
+            const float f = std::clamp(static_cast<float>(layer.fade_elapsed_ms) /
+                                           static_cast<float>(layer.fade_duration_ms),
+                                       0.0F, 1.0F);
+            layer.layer_alpha = layer.stopping ? (1.0F - f) : f;
+            if (f >= 1.0F && layer.stopping) {
+                layer.active = false;
+                layer.stopping = false;
+                layer.layer_alpha = 0.0F;
+                any_changed = true;
+                continue;
+            }
+        } else {
+            layer.layer_alpha = layer.stopping ? 0.0F : 1.0F;
+            if (layer.stopping) {
+                layer.active = false;
+                layer.stopping = false;
+                any_changed = true;
+                continue;
+            }
+        }
+        layer.time_sec += dt_sec;
+        for (auto& pt : layer.particles) {
+            const float sway = std::sin(layer.time_sec * pt.sway_freq + pt.phase) * pt.sway_amp;
+            pt.x += (pt.vx + sway) * dt_sec;
+            pt.y += pt.vy * dt_sec;
+            if (pt.y > static_cast<float>(kVirtualHeight) + pt.size) {
+                pt.y = -pt.size;
+            }
+            if (pt.x < -pt.size) {
+                pt.x = static_cast<float>(kVirtualWidth) + pt.size;
+            } else if (pt.x > static_cast<float>(kVirtualWidth) + pt.size) {
+                pt.x = -pt.size;
+            }
+        }
+        any_changed = true;
+    }
+
+    // 6. Text typewriter reveal
+    if (text_.Tick(dt_ms)) {
+        any_changed = true;
+    }
+
+    if (any_changed) {
+        dirty_ = true;
+    }
+}
+
+bool SceneState::HasActiveAnimations() const {
+    if (video_active_ || dissolve_.active || (camera_.motion_active && !camera_.motion_paused)) {
+        return true;
+    }
+    if (text_.HasActiveReveals()) {
+        return true;
+    }
+    for (const auto& layer : snow_) {
+        if (layer.active) {
+            return true;
+        }
+    }
+    for (const auto& [slot_id, ps] : parts_) {
+        if (ps.motion_active && !ps.motion_paused) {
+            return true;
+        }
+    }
+    for (size_t i = 1; i < prims_.size(); ++i) {
+        const auto& p = prims_[i];
+        if (p.motion_paused) {
+            continue;
+        }
+        if (p.motion_alpha.active || p.motion_move.active || p.motion_rot.active ||
+            p.motion_scale.active || p.motion_z.active || p.anim_active) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SceneState::ColorSet(int32_t color_id, ColorRgba color) {
+    palette_[color_id] = color;
+    text_.SetPaletteColor(color_id, color);
+    dirty_ = true;
+}
+
+void SceneState::GraphLoad(int32_t slot, std::string_view raw_cp932_path) {
+    if (raw_cp932_path.empty()) {
+        graphs_.erase(slot);
+        dirty_ = true;
+        return;
+    }
+    auto& gs = graphs_[slot];
+    gs.canonical_key = Cp932CaseFold(raw_cp932_path);
+    gs.r = 100;
+    gs.g = 100;
+    gs.b = 100;
+    gs.image = (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    dirty_ = true;
+}
+
+void SceneState::GraphRgb(int32_t slot, int32_t r, int32_t g, int32_t b) {
+    auto& gs = graphs_[slot];
+    gs.r = std::clamp(r, 0, 200);
+    gs.g = std::clamp(g, 0, 200);
+    gs.b = std::clamp(b, 0, 200);
+    dirty_ = true;
+}
+
+void SceneState::PartsLoad(int32_t slot, std::string_view raw_cp932_path) {
+    if (raw_cp932_path.empty()) {
+        parts_.erase(slot);
+        dirty_ = true;
+        return;
+    }
+    auto& ps = parts_[slot];
+    ps.canonical_key = Cp932CaseFold(raw_cp932_path);
+    ps.current_frame = 0;
+    ps.prev_frame = 0;
+    ps.r = 100;
+    ps.g = 100;
+    ps.b = 100;
+    ps.motion_active = false;
+    ps.motion_paused = false;
+    ps.prev_image.reset();
+    ps.current_image =
+        (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    dirty_ = true;
+}
+
+void SceneState::PartsAssign(int32_t prim_id, int32_t parts_slot) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.kind = PrimKind::kParts;
+    p.slot_id = parts_slot;
+    p.visible = true;
+    dirty_ = true;
+}
+
+void SceneState::PartsSelect(int32_t parts_slot, int32_t frame_idx) {
+    auto it = parts_.find(parts_slot);
+    if (it == parts_.end()) {
+        return;
+    }
+    auto& ps = it->second;
+    ps.current_frame = std::max(0, frame_idx);
+    ps.motion_active = false;
+    ps.prev_image.reset();
+    if (vfs_ != nullptr && !ps.canonical_key.empty()) {
+        ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
+                                                    static_cast<uint16_t>(ps.current_frame));
+    }
+    dirty_ = true;
+}
+
+void SceneState::PartsRgb(int32_t parts_slot, int32_t r, int32_t g, int32_t b) {
+    auto& ps = parts_[parts_slot];
+    ps.r = std::clamp(r, 0, 200);
+    ps.g = std::clamp(g, 0, 200);
+    ps.b = std::clamp(b, 0, 200);
+    dirty_ = true;
+}
+
+void SceneState::PartsMotion(int32_t parts_slot, int32_t frame_idx, int32_t fade_ms) {
+    auto it = parts_.find(parts_slot);
+    if (it == parts_.end()) {
+        return;
+    }
+    auto& ps = it->second;
+    ps.prev_frame = ps.current_frame;
+    ps.prev_image = ps.current_image;
+    ps.current_frame = std::max(0, frame_idx);
+    if (vfs_ != nullptr && !ps.canonical_key.empty()) {
+        ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
+                                                    static_cast<uint16_t>(ps.current_frame));
+    }
+    if (fade_ms > 0) {
+        ps.motion_active = true;
+        ps.motion_paused = false;
+        ps.motion_elapsed_ms = 0;
+        ps.motion_duration_ms = fade_ms;
+    } else {
+        ps.motion_active = false;
+        ps.prev_image.reset();
+    }
+    dirty_ = true;
+}
+
+void SceneState::PartsMotionPause(int32_t parts_slot, bool pause) {
+    if (auto it = parts_.find(parts_slot); it != parts_.end()) {
+        it->second.motion_paused = pause;
+    }
+}
+
+void SceneState::PartsMotionStop(int32_t parts_slot) {
+    if (auto it = parts_.find(parts_slot); it != parts_.end()) {
+        it->second.motion_active = false;
+        it->second.prev_image.reset();
+        dirty_ = true;
+    }
+}
+
+bool SceneState::PartsMotionTest(int32_t parts_slot) const {
+    auto it = parts_.find(parts_slot);
+    return it != parts_.end() && it->second.motion_active;
+}
+
+void SceneState::DetachFromParent(int32_t prim_id) {
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    if (ValidPrim(p.parent_id)) {
+        auto& siblings = prims_[static_cast<size_t>(p.parent_id)].children;
+        std::erase(siblings, prim_id);
+    }
+    p.parent_id = 0;
+}
+
+bool SceneState::IsAncestor(int32_t candidate_ancestor, int32_t node_id) const noexcept {
+    int32_t cur = node_id;
+    for (int depth = 0; depth < kMaxHierarchyDepth && ValidPrim(cur); ++depth) {
+        if (cur == candidate_ancestor) {
+            return true;
+        }
+        cur = prims_[static_cast<size_t>(cur)].parent_id;
+    }
+    return false;
+}
+
+void SceneState::PrimSetNull(int32_t prim_id) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    DetachFromParent(prim_id);
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    for (int32_t child : p.children) {
+        if (ValidPrim(child)) {
+            prims_[static_cast<size_t>(child)].parent_id = 0;
+        }
+    }
+    p = Primitive{};
+    dirty_ = true;
+}
+
+void SceneState::PrimSetDraw(int32_t prim_id, bool visible) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    prims_[static_cast<size_t>(prim_id)].visible = visible;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetAlpha(int32_t prim_id, int32_t alpha) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    prims_[static_cast<size_t>(prim_id)].alpha = std::clamp(alpha, 0, 255);
+    dirty_ = true;
+}
+
+void SceneState::PrimSetBlend(int32_t prim_id, BlendMode mode) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    prims_[static_cast<size_t>(prim_id)].blend = mode;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetXY(int32_t prim_id, int32_t x, int32_t y) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.x = x;
+    p.y = y;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetWH(int32_t prim_id, int32_t w, int32_t h) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.w = w;
+    p.h = h;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetUV(int32_t prim_id, int32_t u, int32_t v) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.u = u;
+    p.v = v;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetOP(int32_t prim_id, int32_t ox, int32_t oy) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.ox = ox;
+    p.oy = oy;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetZ(int32_t prim_id, int32_t z) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    prims_[static_cast<size_t>(prim_id)].z = z;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetRS(int32_t prim_id, int32_t rot_deg10, int32_t scale_1000) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.rot_deg10 = rot_deg10;
+    p.scale_x_1000 = scale_1000;
+    p.scale_y_1000 = scale_1000;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetRS2(int32_t prim_id, int32_t rot_deg10, int32_t sx_1000, int32_t sy_1000) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.rot_deg10 = rot_deg10;
+    p.scale_x_1000 = sx_1000;
+    p.scale_y_1000 = sy_1000;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetSprt(int32_t prim_id, int32_t graph_slot, int32_t x, int32_t y) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.kind = PrimKind::kSprite;
+    p.slot_id = graph_slot;
+    p.x = x;
+    p.y = y;
+    p.visible = true;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetText(int32_t prim_id, int32_t text_slot, int32_t x, int32_t y) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.kind = PrimKind::kText;
+    p.slot_id = text_slot;
+    p.x = x;
+    p.y = y;
+    p.visible = true;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetTile(int32_t prim_id, int32_t color_id, int32_t x, int32_t y, int32_t w,
+                             int32_t h) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.kind = PrimKind::kTile;
+    p.slot_id = color_id;
+    p.x = x;
+    p.y = y;
+    p.w = w;
+    p.h = h;
+    p.visible = true;
+    dirty_ = true;
+}
+
+void SceneState::PrimSetSnow(int32_t prim_id, int32_t snow_id, int32_t x, int32_t y) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.kind = PrimKind::kSnow;
+    p.slot_id = snow_id;
+    p.x = x;
+    p.y = y;
+    p.visible = true;
+    dirty_ = true;
+}
+
+void SceneState::PrimGroupIn(int32_t prim_id, int32_t parent_id) {
+    if (!ValidPrim(prim_id) || !ValidPrim(parent_id) || prim_id == parent_id) {
+        return;
+    }
+    if (IsAncestor(prim_id, parent_id)) {
+        return;  // Prevent hierarchy cycles.
+    }
+    DetachFromParent(prim_id);
+    auto& parent = prims_[static_cast<size_t>(parent_id)];
+    if (parent.kind == PrimKind::kNull) {
+        parent.kind = PrimKind::kGroup;
+        parent.visible = true;
+    }
+    parent.children.push_back(prim_id);
+    prims_[static_cast<size_t>(prim_id)].parent_id = parent_id;
+    dirty_ = true;
+}
+
+void SceneState::PrimGroupOut(int32_t prim_id) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    DetachFromParent(prim_id);
+    dirty_ = true;
+}
+
+void SceneState::PrimExitGroup(int32_t prim_id) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    for (int32_t child : p.children) {
+        if (ValidPrim(child)) {
+            prims_[static_cast<size_t>(child)].parent_id = 0;
+        }
+    }
+    p.children.clear();
+    dirty_ = true;
+}
+
+void SceneState::PrimGroupMove(int32_t prim_id, int32_t target_parent_id) {
+    PrimGroupIn(prim_id, target_parent_id);
+}
+
+void SceneState::PrimHit(int32_t prim_id, bool enable) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    prims_[static_cast<size_t>(prim_id)].hit_enabled = enable;
+}
+
+void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms,
+                             int32_t ease, int32_t loop) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.alpha = std::clamp(from_a, 0, 255);
+    p.motion_alpha = MotionChannel{.active = true,
+                                   .from_a = static_cast<float>(from_a),
+                                   .to_a = static_cast<float>(to_a),
+                                   .from_b = 0.0F,
+                                   .to_b = 0.0F,
+                                   .elapsed_ms = 0,
+                                   .duration_ms = dur_ms,
+                                   .ease = ease,
+                                   .loop = loop};
+    if (dur_ms <= 0) {
+        p.alpha = std::clamp(to_a, 0, 255);
+        p.motion_alpha.active = false;
+    }
+    dirty_ = true;
+}
+
+void SceneState::MotionAlphaStop(int32_t prim_id) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].motion_alpha.active = false;
+    }
+}
+
+bool SceneState::MotionAlphaTest(int32_t prim_id) const {
+    return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_alpha.active;
+}
+
+void SceneState::MotionAnim(int32_t prim_id, int32_t p1, int32_t p2, int32_t p3) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.anim_active = true;
+    p.anim_param1 = p1;
+    p.anim_param2 = p2;
+    p.anim_param3 = p3;
+    p.anim_elapsed_ms = 0;
+    dirty_ = true;
+}
+
+void SceneState::MotionAnimStop(int32_t prim_id) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].anim_active = false;
+    }
+}
+
+bool SceneState::MotionAnimTest(int32_t prim_id) const {
+    return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].anim_active;
+}
+
+void SceneState::MotionMove(int32_t prim_id, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                            int32_t dur_ms, int32_t ease, int32_t loop) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.x = x0;
+    p.y = y0;
+    p.motion_move = MotionChannel{.active = true,
+                                  .from_a = static_cast<float>(x0),
+                                  .to_a = static_cast<float>(x1),
+                                  .from_b = static_cast<float>(y0),
+                                  .to_b = static_cast<float>(y1),
+                                  .elapsed_ms = 0,
+                                  .duration_ms = dur_ms,
+                                  .ease = ease,
+                                  .loop = loop};
+    if (dur_ms <= 0) {
+        p.x = x1;
+        p.y = y1;
+        p.motion_move.active = false;
+    }
+    dirty_ = true;
+}
+
+void SceneState::MotionMoveStop(int32_t prim_id) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].motion_move.active = false;
+    }
+}
+
+bool SceneState::MotionMoveTest(int32_t prim_id) const {
+    return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_move.active;
+}
+
+void SceneState::MotionMoveR(int32_t prim_id, int32_t from_r, int32_t to_r, int32_t dur_ms,
+                             int32_t ease, int32_t loop) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.rot_deg10 = from_r;
+    p.motion_rot = MotionChannel{.active = true,
+                                 .from_a = static_cast<float>(from_r),
+                                 .to_a = static_cast<float>(to_r),
+                                 .from_b = 0.0F,
+                                 .to_b = 0.0F,
+                                 .elapsed_ms = 0,
+                                 .duration_ms = dur_ms,
+                                 .ease = ease,
+                                 .loop = loop};
+    if (dur_ms <= 0) {
+        p.rot_deg10 = to_r;
+        p.motion_rot.active = false;
+    }
+    dirty_ = true;
+}
+
+void SceneState::MotionMoveRStop(int32_t prim_id) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].motion_rot.active = false;
+    }
+}
+
+bool SceneState::MotionMoveRTest(int32_t prim_id) const {
+    return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_rot.active;
+}
+
+void SceneState::MotionMoveS2(int32_t prim_id, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+                              int32_t dur_ms, int32_t ease, int32_t loop) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.scale_x_1000 = sx0;
+    p.scale_y_1000 = sy0;
+    p.motion_scale = MotionChannel{.active = true,
+                                   .from_a = static_cast<float>(sx0),
+                                   .to_a = static_cast<float>(sx1),
+                                   .from_b = static_cast<float>(sy0),
+                                   .to_b = static_cast<float>(sy1),
+                                   .elapsed_ms = 0,
+                                   .duration_ms = dur_ms,
+                                   .ease = ease,
+                                   .loop = loop};
+    if (dur_ms <= 0) {
+        p.scale_x_1000 = sx1;
+        p.scale_y_1000 = sy1;
+        p.motion_scale.active = false;
+    }
+    dirty_ = true;
+}
+
+void SceneState::MotionMoveS2Stop(int32_t prim_id) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].motion_scale.active = false;
+    }
+}
+
+bool SceneState::MotionMoveS2Test(int32_t prim_id) const {
+    return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_scale.active;
+}
+
+void SceneState::MotionMoveZ(int32_t prim_id, int32_t from_z, int32_t to_z, int32_t dur_ms,
+                             int32_t ease, int32_t loop) {
+    if (!ValidPrim(prim_id)) {
+        return;
+    }
+    auto& p = prims_[static_cast<size_t>(prim_id)];
+    p.z = from_z;
+    p.motion_z = MotionChannel{.active = true,
+                               .from_a = static_cast<float>(from_z),
+                               .to_a = static_cast<float>(to_z),
+                               .from_b = 0.0F,
+                               .to_b = 0.0F,
+                               .elapsed_ms = 0,
+                               .duration_ms = dur_ms,
+                               .ease = ease,
+                               .loop = loop};
+    if (dur_ms <= 0) {
+        p.z = to_z;
+        p.motion_z.active = false;
+    }
+    dirty_ = true;
+}
+
+void SceneState::MotionMoveZStop(int32_t prim_id) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].motion_z.active = false;
+    }
+}
+
+bool SceneState::MotionMoveZTest(int32_t prim_id) const {
+    return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_z.active;
+}
+
+void SceneState::MotionPause(int32_t prim_id, bool pause) {
+    if (ValidPrim(prim_id)) {
+        prims_[static_cast<size_t>(prim_id)].motion_paused = pause;
+    }
+}
+
+void SceneState::DissolveStart(const DissolveParams& params) {
+    dissolve_.params = params;
+    dissolve_.elapsed_ms = 0;
+    dissolve_.progress = 0.0F;
+    dissolve_.feather =
+        (params.p3 > 0) ? std::clamp(static_cast<float>(params.p3) / 255.0F, 0.02F, 0.5F) : 0.15F;
+    dissolve_.mask_image.reset();
+    if (vfs_ != nullptr && !params.mask_path_cp932.empty()) {
+        dissolve_.mask_image = image_cache_.GetOrDecode(*vfs_, params.mask_path_cp932, 0);
+    }
+    if (params.duration_ms > 0) {
+        dissolve_.active = true;
+        dissolve_.snapshot_pending = true;
+    } else {
+        dissolve_.active = false;
+        dissolve_.snapshot_pending = false;
+        dissolve_.progress = 1.0F;
+    }
+    dirty_ = true;
+}
+
+void SceneState::DissolveFinish() {
+    dissolve_.active = false;
+    dissolve_.snapshot_pending = false;
+    dissolve_.progress = 1.0F;
+    dissolve_.mask_image.reset();
+    dirty_ = true;
+}
+
+void SceneState::InitSnowParticles(SnowLayerState& layer) {
+    const int32_t count = std::clamp(layer.params.count > 0 ? layer.params.count : 80, 1, 512);
+    layer.particles.resize(static_cast<size_t>(count));
+    uint32_t seed = 0x5EED1234U ^ static_cast<uint32_t>(layer.params.snow_id * 977 + count * 31);
+    const float base_speed = layer.params.p4 > 0 ? static_cast<float>(layer.params.p4) : 110.0F;
+    const auto wind_x = static_cast<float>(layer.params.p5);
+    const float base_size = layer.params.p3 > 0 ? static_cast<float>(layer.params.p3) : 18.0F;
+
+    for (auto& pt : layer.particles) {
+        pt.x = RandUnit(seed) * static_cast<float>(kVirtualWidth);
+        pt.y = RandUnit(seed) * static_cast<float>(kVirtualHeight);
+        pt.vy = base_speed * (0.6F + 0.8F * RandUnit(seed));
+        pt.vx = wind_x + (RandUnit(seed) - 0.5F) * 25.0F;
+        pt.size = base_size * (0.5F + 0.9F * RandUnit(seed));
+        pt.alpha = 0.45F + 0.55F * RandUnit(seed);
+        pt.phase = RandUnit(seed) * 2.0F * std::numbers::pi_v<float>;
+        pt.sway_amp = 10.0F + 25.0F * RandUnit(seed);
+        pt.sway_freq = 0.8F + 1.4F * RandUnit(seed);
+    }
+}
+
+void SceneState::SnowConfigure(const SnowParams& params) {
+    const uint32_t idx = (params.snow_id >= 0 && std::cmp_less(params.snow_id, kMaxSnowLayers))
+                             ? static_cast<uint32_t>(params.snow_id)
+                             : 0U;
+    auto& layer = snow_[idx];
+    layer.configured = true;
+    layer.params = params;
+    InitSnowParticles(layer);
+    dirty_ = true;
+}
+
+void SceneState::SnowStart(int32_t snow_id, int32_t fade_ms) {
+    const uint32_t idx = (snow_id >= 0 && std::cmp_less(snow_id, kMaxSnowLayers))
+                             ? static_cast<uint32_t>(snow_id)
+                             : 0U;
+    auto& layer = snow_[idx];
+    if (layer.particles.empty()) {
+        InitSnowParticles(layer);
+    }
+    layer.active = true;
+    layer.stopping = false;
+    layer.fade_elapsed_ms = 0;
+    layer.fade_duration_ms = std::max(0, fade_ms);
+    layer.layer_alpha = (fade_ms > 0) ? 0.0F : 1.0F;
+    dirty_ = true;
+}
+
+void SceneState::SnowStop(int32_t snow_id, int32_t fade_ms) {
+    const uint32_t idx = (snow_id >= 0 && std::cmp_less(snow_id, kMaxSnowLayers))
+                             ? static_cast<uint32_t>(snow_id)
+                             : 0U;
+    auto& layer = snow_[idx];
+    if (!layer.active) {
+        return;
+    }
+    if (fade_ms <= 0) {
+        layer.active = false;
+        layer.stopping = false;
+        layer.layer_alpha = 0.0F;
+    } else {
+        layer.stopping = true;
+        layer.fade_elapsed_ms = 0;
+        layer.fade_duration_ms = fade_ms;
+    }
+    dirty_ = true;
+}
+
+void SceneState::V3DSet(int32_t x, int32_t y, int32_t z) {
+    camera_.x = static_cast<float>(x);
+    camera_.y = static_cast<float>(y);
+    camera_.z = static_cast<float>(z);
+    camera_.motion_active = false;
+    dirty_ = true;
+}
+
+void SceneState::V3DMotion(int32_t x, int32_t y, int32_t z, int32_t dur_ms, int32_t ease,
+                           int32_t /*flags*/) {
+    camera_.from_x = camera_.x;
+    camera_.from_y = camera_.y;
+    camera_.from_z = camera_.z;
+    camera_.to_x = static_cast<float>(x);
+    camera_.to_y = static_cast<float>(y);
+    camera_.to_z = static_cast<float>(z);
+    camera_.elapsed_ms = 0;
+    camera_.duration_ms = dur_ms;
+    camera_.ease = ease;
+    camera_.motion_paused = false;
+    if (dur_ms > 0) {
+        camera_.motion_active = true;
+    } else {
+        camera_.x = camera_.to_x;
+        camera_.y = camera_.to_y;
+        camera_.z = camera_.to_z;
+        camera_.motion_active = false;
+    }
+    dirty_ = true;
+}
+
+void SceneState::V3DMotionPause(bool pause) {
+    camera_.motion_paused = pause;
+}
+
+void SceneState::V3DMotionStop() {
+    camera_.motion_active = false;
+}
+
+void SceneState::GaijiLoad(std::string_view utf8_char, int32_t font_size,
+                           std::string_view raw_cp932_path) {
+    if (vfs_ == nullptr || utf8_char.empty() || raw_cp932_path.empty()) {
+        return;
+    }
+    size_t pos = 0;
+    const uint32_t cp = NextUtf8Codepoint(utf8_char, pos);
+    auto img = image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0);
+    if (img) {
+        text_.RegisterGaiji(cp, font_size, *img);
+        dirty_ = true;
+    }
+}
+
+void SceneState::TextBuff(int32_t slot, int32_t w, int32_t h) {
+    text_.TextBuff(slot, w, h);
+    dirty_ = true;
+}
+void SceneState::TextClear(int32_t slot) {
+    text_.TextClear(slot);
+    dirty_ = true;
+}
+void SceneState::TextColor(int32_t slot, int32_t fg_id, int32_t outline_id, int32_t shadow_id) {
+    text_.TextColor(slot, fg_id, outline_id, shadow_id);
+    dirty_ = true;
+}
+void SceneState::TextFont(int32_t slot, int32_t font_idx, int32_t bold) {
+    text_.TextFont(slot, font_idx, bold);
+    dirty_ = true;
+}
+void SceneState::TextFontSet(int32_t font_idx) {
+    text_.TextFontSet(font_idx);
+    dirty_ = true;
+}
+void SceneState::TextFormat(int32_t slot, int32_t p1, int32_t p2, int32_t p3, int32_t p4,
+                            int32_t p5, int32_t p6) {
+    text_.TextFormat(slot, p1, p2, p3, p4, p5, p6);
+    dirty_ = true;
+}
+void SceneState::TextFunction(int32_t slot, int32_t mode, int32_t outline_en, int32_t shadow_en) {
+    text_.TextFunction(slot, mode, outline_en, shadow_en);
+    dirty_ = true;
+}
+void SceneState::TextOutSize(int32_t slot, int32_t main_px, int32_t ruby_px) {
+    text_.TextOutSize(slot, main_px, ruby_px);
+    dirty_ = true;
+}
+void SceneState::TextPause(int32_t slot, bool pause) {
+    text_.TextPause(slot, pause);
+}
+void SceneState::TextPos(int32_t slot, int32_t x, int32_t y) {
+    text_.TextPos(slot, x, y);
+}
+void SceneState::TextPrint(int32_t slot, std::string_view decoded_utf8) {
+    text_.TextPrint(slot, decoded_utf8);
+    dirty_ = true;
+}
+void SceneState::TextRepaint() {
+    text_.TextRepaint();
+    dirty_ = true;
+}
+void SceneState::TextShadowDist(int32_t slot, int32_t dist_px) {
+    text_.TextShadowDist(slot, dist_px);
+    dirty_ = true;
+}
+void SceneState::TextSize(int32_t slot, int32_t main_px, int32_t ruby_px) {
+    text_.TextSize(slot, main_px, ruby_px);
+    dirty_ = true;
+}
+void SceneState::TextSkip(int32_t slot, bool instant) {
+    text_.TextSkip(slot, instant);
+    dirty_ = true;
+}
+void SceneState::TextSpace(int32_t slot, int32_t char_px, int32_t line_px) {
+    text_.TextSpace(slot, char_px, line_px);
+    dirty_ = true;
+}
+void SceneState::TextSpeed(int32_t slot, int32_t speed) {
+    text_.TextSpeed(slot, speed);
+}
+void SceneState::TextSuspendChr(int32_t slot, std::string_view kinsoku_utf8) {
+    text_.TextSuspendChr(slot, kinsoku_utf8);
+}
+
+void SceneState::LipAnim(int32_t /*p0*/, int32_t /*p1*/, int32_t /*p2*/, int32_t /*p3*/,
+                         int32_t /*p4*/, int32_t /*p5*/, int32_t /*p6*/, int32_t /*p7*/) {}
+void SceneState::LipSync(int32_t /*p0*/, int32_t /*p1*/) {}
+
+void SceneState::CursorChange(int32_t cursor_id) {
+    cursor_id_ = cursor_id;
+}
+void SceneState::CursorMove(int32_t /*x*/, int32_t /*y*/, int32_t /*mode*/) {}
+void SceneState::CursorShow(bool show) {
+    cursor_visible_ = show;
+}
+int32_t SceneState::WindowMode(int32_t /*mode*/) {
+    return 1;  // Always fullscreen on Android
+}
+
+void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent_y,
+                                   float parent_alpha, int depth,
+                                   std::vector<RenderCommand>& out) const {
+    if (depth >= kMaxHierarchyDepth || !ValidPrim(prim_id)) {
+        return;
+    }
+    const auto& p = prims_[static_cast<size_t>(prim_id)];
+    if (p.kind == PrimKind::kNull || !p.visible || p.alpha <= 0) {
+        return;
+    }
+
+    const float eff_alpha = parent_alpha * (static_cast<float>(p.alpha) / 255.0F);
+    if (eff_alpha <= 0.001F) {
+        return;
+    }
+
+    // Apply Virtual 3D camera parallax & zoom for primitives with Z depth
+    const float z_depth = 1000.0F + static_cast<float>(p.z) - camera_.z;
+    const float z_scale = (z_depth > 50.0F) ? (1000.0F / z_depth) : 1.0F;
+    const float cam_dx = (p.z != 0 || camera_.x != 0.0F) ? (-camera_.x * z_scale) : 0.0F;
+    const float cam_dy = (p.z != 0 || camera_.y != 0.0F) ? (-camera_.y * z_scale) : 0.0F;
+
+    const float world_x = parent_x + static_cast<float>(p.x) + cam_dx;
+    const float world_y = parent_y + static_cast<float>(p.y) + cam_dy;
+
+    if (p.kind != PrimKind::kGroup) {
+        RenderCommand cmd{};
+        cmd.kind = p.kind;
+        cmd.prim_id = prim_id;
+        cmd.slot_id = p.slot_id;
+        cmd.x = world_x;
+        cmd.y = world_y;
+        cmd.u = static_cast<float>(p.u);
+        cmd.v = static_cast<float>(p.v);
+        cmd.ox = static_cast<float>(p.ox);
+        cmd.oy = static_cast<float>(p.oy);
+        cmd.rot_deg = static_cast<float>(p.rot_deg10) / 10.0F;
+        cmd.scale_x = (static_cast<float>(p.scale_x_1000) / 1000.0F) * z_scale;
+        cmd.scale_y = (static_cast<float>(p.scale_y_1000) / 1000.0F) * z_scale;
+        cmd.alpha = eff_alpha;
+        cmd.blend = p.blend;
+
+        if (p.kind == PrimKind::kSprite) {
+            if (p.slot_id == kMovieSpriteSlot) {
+                cmd.is_movie_slot = true;
+                cmd.w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(kVirtualWidth);
+                cmd.h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(kVirtualHeight);
+                out.push_back(std::move(cmd));
+            } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
+                if (gs->image && !gs->image->Empty()) {
+                    cmd.x += static_cast<float>(gs->image->offset_x);
+                    cmd.y += static_cast<float>(gs->image->offset_y);
+                    cmd.w =
+                        p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(gs->image->width);
+                    cmd.h =
+                        p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(gs->image->height);
+                    cmd.tint_r = static_cast<float>(gs->r) / 100.0F;
+                    cmd.tint_g = static_cast<float>(gs->g) / 100.0F;
+                    cmd.tint_b = static_cast<float>(gs->b) / 100.0F;
+                    cmd.asset_key = gs->canonical_key;
+                    cmd.image = gs->image;
+                    out.push_back(std::move(cmd));
+                }
+            }
+        } else if (p.kind == PrimKind::kParts) {
+            if (const PartsSlot* ps = GetPartsSlot(p.slot_id)) {
+                if (ps->current_image && !ps->current_image->Empty()) {
+                    cmd.x += static_cast<float>(ps->current_image->offset_x);
+                    cmd.y += static_cast<float>(ps->current_image->offset_y);
+                    cmd.w = p.w > 0 ? static_cast<float>(p.w)
+                                    : static_cast<float>(ps->current_image->width);
+                    cmd.h = p.h > 0 ? static_cast<float>(p.h)
+                                    : static_cast<float>(ps->current_image->height);
+                    cmd.tint_r = static_cast<float>(ps->r) / 100.0F;
+                    cmd.tint_g = static_cast<float>(ps->g) / 100.0F;
+                    cmd.tint_b = static_cast<float>(ps->b) / 100.0F;
+                    cmd.frame_index = ps->current_frame;
+                    cmd.asset_key = ps->canonical_key;
+                    cmd.image = ps->current_image;
+                    if (ps->motion_active && ps->prev_image && ps->motion_duration_ms > 0) {
+                        cmd.prev_frame_index = ps->prev_frame;
+                        cmd.prev_image = ps->prev_image;
+                        cmd.parts_blend = std::clamp(static_cast<float>(ps->motion_elapsed_ms) /
+                                                         static_cast<float>(ps->motion_duration_ms),
+                                                     0.0F, 1.0F);
+                    }
+                    out.push_back(std::move(cmd));
+                }
+            }
+        } else if (p.kind == PrimKind::kTile) {
+            cmd.w = static_cast<float>(p.w);
+            cmd.h = static_cast<float>(p.h);
+            if (auto it = palette_.find(p.slot_id); it != palette_.end()) {
+                cmd.tile_color = it->second;
+            }
+            out.push_back(std::move(cmd));
+        } else if (p.kind == PrimKind::kText) {
+            if (const TextBuffer* tb = text_.GetBuffer(p.slot_id)) {
+                cmd.w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(tb->width);
+                cmd.h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(tb->height);
+                out.push_back(std::move(cmd));
+            }
+        } else if (p.kind == PrimKind::kSnow) {
+            out.push_back(std::move(cmd));
+        }
+    }
+
+    for (int32_t child_id : p.children) {
+        EmitPrimRecursive(child_id, world_x, world_y, eff_alpha, depth + 1, out);
+    }
+}
+
+std::vector<RenderCommand> SceneState::BuildDrawList() const {
+    std::vector<RenderCommand> out;
+    out.reserve(64);
+    for (size_t i = 1; i < prims_.size(); ++i) {
+        const auto& p = prims_[i];
+        if (p.parent_id == 0 && p.kind != PrimKind::kNull && p.visible) {
+            EmitPrimRecursive(static_cast<int32_t>(i), 0.0F, 0.0F, 1.0F, 0, out);
+        }
+    }
+    return out;
+}
+
+SaveThumbnail SceneState::CaptureThumbnail(uint32_t w, uint32_t h) {
+    if (thumbnail_cb_) {
+        auto gpu_thumb = thumbnail_cb_(w, h);
+        if (gpu_thumb.width == w && gpu_thumb.height == h && !gpu_thumb.rgba.empty()) {
+            return gpu_thumb;
+        }
+    }
+
+    // Software fallback: composite visible tiles and sprites downsampled to w x h RGBA8.
+    SaveThumbnail thumb{};
+    thumb.width = w;
+    thumb.height = h;
+    thumb.rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4U, 0);
+    if (w == 0 || h == 0) {
+        return thumb;
+    }
+
+    // Fill opaque black base
+    for (size_t i = 3; i < thumb.rgba.size(); i += 4U) {
+        thumb.rgba[i] = 255;
+    }
+
+    const auto cmds = BuildDrawList();
+    const float sx_inv = static_cast<float>(kVirtualWidth) / static_cast<float>(w);
+    const float sy_inv = static_cast<float>(kVirtualHeight) / static_cast<float>(h);
+
+    for (const auto& cmd : cmds) {
+        if (cmd.kind == PrimKind::kTile) {
+            for (uint32_t ty = 0; ty < h; ++ty) {
+                const float vy = (static_cast<float>(ty) + 0.5F) * sy_inv;
+                if (vy < cmd.y || vy >= cmd.y + cmd.h) {
+                    continue;
+                }
+                for (uint32_t tx = 0; tx < w; ++tx) {
+                    const float vx = (static_cast<float>(tx) + 0.5F) * sx_inv;
+                    if (vx < cmd.x || vx >= cmd.x + cmd.w) {
+                        continue;
+                    }
+                    uint8_t* dst = thumb.rgba.data() + (static_cast<size_t>(ty) * w + tx) * 4U;
+                    const float a = cmd.alpha * (static_cast<float>(cmd.tile_color.a) / 255.0F);
+                    dst[0] = static_cast<uint8_t>(static_cast<float>(cmd.tile_color.r) * a +
+                                                  static_cast<float>(dst[0]) * (1.0F - a));
+                    dst[1] = static_cast<uint8_t>(static_cast<float>(cmd.tile_color.g) * a +
+                                                  static_cast<float>(dst[1]) * (1.0F - a));
+                    dst[2] = static_cast<uint8_t>(static_cast<float>(cmd.tile_color.b) * a +
+                                                  static_cast<float>(dst[2]) * (1.0F - a));
+                    dst[3] = 255;
+                }
+            }
+        } else if ((cmd.kind == PrimKind::kSprite || cmd.kind == PrimKind::kParts) && cmd.image &&
+                   cmd.image->format == PixelFormat::kRgba8 && !cmd.image->Empty()) {
+            const auto& img = *cmd.image;
+            const float draw_w = std::max(1.0F, cmd.w * cmd.scale_x);
+            const float draw_h = std::max(1.0F, cmd.h * cmd.scale_y);
+            for (uint32_t ty = 0; ty < h; ++ty) {
+                const float vy = (static_cast<float>(ty) + 0.5F) * sy_inv;
+                if (vy < cmd.y || vy >= cmd.y + draw_h) {
+                    continue;
+                }
+                const uint32_t iy = std::min<uint32_t>(
+                    img.height - 1U, static_cast<uint32_t>(((vy - cmd.y) / draw_h) *
+                                                           static_cast<float>(img.height)));
+                for (uint32_t tx = 0; tx < w; ++tx) {
+                    const float vx = (static_cast<float>(tx) + 0.5F) * sx_inv;
+                    if (vx < cmd.x || vx >= cmd.x + draw_w) {
+                        continue;
+                    }
+                    const uint32_t ix = std::min<uint32_t>(
+                        img.width - 1U, static_cast<uint32_t>(((vx - cmd.x) / draw_w) *
+                                                              static_cast<float>(img.width)));
+                    const uint8_t* src =
+                        img.pixels.data() + (static_cast<size_t>(iy) * img.width + ix) * 4U;
+                    uint8_t* dst = thumb.rgba.data() + (static_cast<size_t>(ty) * w + tx) * 4U;
+                    const float a = cmd.alpha * (static_cast<float>(src[3]) / 255.0F);
+                    dst[0] = static_cast<uint8_t>(
+                        std::clamp(static_cast<float>(src[0]) * cmd.tint_r, 0.0F, 255.0F) * a +
+                        static_cast<float>(dst[0]) * (1.0F - a));
+                    dst[1] = static_cast<uint8_t>(
+                        std::clamp(static_cast<float>(src[1]) * cmd.tint_g, 0.0F, 255.0F) * a +
+                        static_cast<float>(dst[1]) * (1.0F - a));
+                    dst[2] = static_cast<uint8_t>(
+                        std::clamp(static_cast<float>(src[2]) * cmd.tint_b, 0.0F, 255.0F) * a +
+                        static_cast<float>(dst[2]) * (1.0F - a));
+                    dst[3] = 255;
+                }
+            }
+        }
+    }
+    return thumb;
+}
+
+}  // namespace we

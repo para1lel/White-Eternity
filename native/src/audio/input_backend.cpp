@@ -1,0 +1,300 @@
+#include "we/audio/input_backend.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace we {
+
+void InputBackend::SetSurfaceSize(int32_t width, int32_t height) noexcept {
+    std::scoped_lock lock(mutex_);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    surface_w_ = width;
+    surface_h_ = height;
+
+    const float target_aspect =
+        static_cast<float>(kVirtualWidth) / static_cast<float>(kVirtualHeight);
+    const auto phys_w = static_cast<float>(width);
+    const auto phys_h = static_cast<float>(height);
+    const float phys_aspect = phys_w / phys_h;
+
+    if (phys_aspect > target_aspect) {
+        // Wider than 16:9 (e.g. Xiaomi 20:9 landscape): pillarbox left/right
+        vp_h_ = phys_h;
+        vp_w_ = phys_h * target_aspect;
+        vp_x_ = (phys_w - vp_w_) * 0.5f;
+        vp_y_ = 0.0f;
+    } else {
+        // Taller than 16:9: letterbox top/bottom
+        vp_w_ = phys_w;
+        vp_h_ = phys_w / target_aspect;
+        vp_x_ = 0.0f;
+        vp_y_ = (phys_h - vp_h_) * 0.5f;
+    }
+}
+
+bool InputBackend::ProjectToVirtual(float phys_x, float phys_y, int32_t& out_vx,
+                                    int32_t& out_vy) const noexcept {
+    if (vp_w_ <= 0.0f || vp_h_ <= 0.0f) {
+        out_vx = 0;
+        out_vy = 0;
+        return false;
+    }
+    const float nx = (phys_x - vp_x_) / vp_w_;
+    const float ny = (phys_y - vp_y_) / vp_h_;
+    const bool inside = (nx >= 0.0f && nx <= 1.0f && ny >= 0.0f && ny <= 1.0f);
+
+    const float clamped_x = std::clamp(nx, 0.0f, 1.0f);
+    const float clamped_y = std::clamp(ny, 0.0f, 1.0f);
+    out_vx = std::clamp(static_cast<int32_t>(std::lround(clamped_x * (kVirtualWidth - 1))), 0,
+                        static_cast<int32_t>(kVirtualWidth - 1));
+    out_vy = std::clamp(static_cast<int32_t>(std::lround(clamped_y * (kVirtualHeight - 1))), 0,
+                        static_cast<int32_t>(kVirtualHeight - 1));
+    return inside;
+}
+
+void InputBackend::OnTouchDown(int32_t pointer_id, float phys_x, float phys_y,
+                               int32_t pointer_count, int64_t time_ms) noexcept {
+    std::scoped_lock lock(mutex_);
+    int32_t vx = 0;
+    int32_t vy = 0;
+    const bool inside = ProjectToVirtual(phys_x, phys_y, vx, vy);
+    curs_in_ = inside;
+    curs_x_ = vx;
+    curs_y_ = vy;
+
+    if (pointer_count >= 2) {
+        two_finger_seen_ = true;
+        if (long_press_active_) {
+            held_mask_ &= ~InputBitMask(InputBit::kCtrl);
+            long_press_active_ = false;
+        }
+        return;
+    }
+
+    primary_down_ = true;
+    primary_id_ = pointer_id;
+    down_x_ = phys_x;
+    down_y_ = phys_y;
+    last_x_ = phys_x;
+    last_y_ = phys_y;
+    down_time_ms_ = time_ms;
+    moved_beyond_slop_ = false;
+    swipe_consumed_ = false;
+    long_press_active_ = false;
+    two_finger_seen_ = false;
+}
+
+void InputBackend::OnTouchMove(int32_t pointer_id, float phys_x, float phys_y,
+                               int64_t /*time_ms*/) noexcept {
+    std::scoped_lock lock(mutex_);
+    int32_t vx = 0;
+    int32_t vy = 0;
+    curs_in_ = ProjectToVirtual(phys_x, phys_y, vx, vy);
+    curs_x_ = vx;
+    curs_y_ = vy;
+
+    if (!primary_down_ || pointer_id != primary_id_ || two_finger_seen_) {
+        return;
+    }
+
+    last_x_ = phys_x;
+    last_y_ = phys_y;
+    const float dx = phys_x - down_x_;
+    const float dy = phys_y - down_y_;
+    if (std::hypot(dx, dy) > kTapSlopPx) {
+        moved_beyond_slop_ = true;
+    }
+
+    if (!swipe_consumed_ && !long_press_active_ && std::abs(dy) >= kSwipeThresholdPx &&
+        std::abs(dy) > std::abs(dx) * 1.25f) {
+        swipe_consumed_ = true;
+        if (dy < 0.0f) {
+            // Swipe up -> Wheel up / Backlog
+            pending_wheel_ += 1;
+            pending_pulse_mask_ |= InputBitMask(InputBit::kUp);
+        } else {
+            // Swipe down -> Hide / restore text window
+            pending_pulse_mask_ |= InputBitMask(InputBit::kSpace);
+        }
+    }
+}
+
+void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
+                             int32_t remaining_pointers, int64_t time_ms) noexcept {
+    std::scoped_lock lock(mutex_);
+    int32_t vx = 0;
+    int32_t vy = 0;
+    curs_in_ = ProjectToVirtual(phys_x, phys_y, vx, vy);
+    curs_x_ = vx;
+    curs_y_ = vy;
+
+    if (long_press_active_) {
+        held_mask_ &= ~InputBitMask(InputBit::kCtrl);
+        long_press_active_ = false;
+    }
+
+    if (two_finger_seen_) {
+        if (remaining_pointers == 0) {
+            // Two-finger tap -> Right click (System menu / Cancel)
+            if ((time_ms - down_time_ms_) < kLongPressMs && !swipe_consumed_) {
+                pending_pulse_mask_ |= InputBitMask(InputBit::kMouseRight);
+            }
+            primary_down_ = false;
+            primary_id_ = -1;
+            two_finger_seen_ = false;
+        }
+        return;
+    }
+
+    if (primary_down_ && pointer_id == primary_id_) {
+        const bool is_tap =
+            !moved_beyond_slop_ && !swipe_consumed_ && (time_ms - down_time_ms_) < kLongPressMs;
+        if (is_tap) {
+            pending_pulse_mask_ |= InputBitMask(InputBit::kMouseLeft);
+        }
+        primary_down_ = false;
+        primary_id_ = -1;
+    }
+}
+
+void InputBackend::OnTouchCancel() noexcept {
+    std::scoped_lock lock(mutex_);
+    if (long_press_active_) {
+        held_mask_ &= ~InputBitMask(InputBit::kCtrl);
+        long_press_active_ = false;
+    }
+    primary_down_ = false;
+    primary_id_ = -1;
+    two_finger_seen_ = false;
+    swipe_consumed_ = false;
+}
+
+void InputBackend::OnBackPressed() noexcept {
+    std::scoped_lock lock(mutex_);
+    pending_pulse_mask_ |= InputBitMask(InputBit::kMouseRight) | InputBitMask(InputBit::kEscape);
+}
+
+void InputBackend::InjectPulse(InputBit bit) noexcept {
+    std::scoped_lock lock(mutex_);
+    pending_pulse_mask_ |= InputBitMask(bit);
+}
+
+void InputBackend::SetHold(InputBit bit, bool held) noexcept {
+    std::scoped_lock lock(mutex_);
+    if (held) {
+        held_mask_ |= InputBitMask(bit);
+    } else {
+        held_mask_ &= ~InputBitMask(bit);
+    }
+}
+
+void InputBackend::BeginFrame(int64_t now_ms) noexcept {
+    std::scoped_lock lock(mutex_);
+    if (primary_down_ && !moved_beyond_slop_ && !swipe_consumed_ && !two_finger_seen_ &&
+        !long_press_active_ && (now_ms - down_time_ms_) >= kLongPressMs) {
+        long_press_active_ = true;
+        held_mask_ |= InputBitMask(InputBit::kCtrl);
+    }
+
+    const uint32_t effective_state = (held_mask_ | pending_pulse_mask_) & ~control_mask_;
+    frame_down_ = (effective_state & ~prev_state_mask_) | (pending_pulse_mask_ & ~control_mask_);
+    frame_up_ = prev_state_mask_ & ~effective_state;
+    frame_state_ = effective_state;
+    frame_repeat_ = frame_down_;
+    frame_wheel_ = pending_wheel_;
+
+    prev_state_mask_ = held_mask_ & ~control_mask_;
+    pending_pulse_mask_ = 0;
+    pending_wheel_ = 0;
+}
+
+void InputBackend::EndFrame() noexcept {
+    std::scoped_lock lock(mutex_);
+    frame_down_ = 0;
+    frame_up_ = 0;
+    frame_repeat_ = 0;
+    frame_wheel_ = 0;
+}
+
+bool InputBackend::HasPendingInput() const noexcept {
+    std::scoped_lock lock(mutex_);
+    return pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0;
+}
+
+int32_t InputBackend::NextWakeupMs(int64_t now_ms) const noexcept {
+    std::scoped_lock lock(mutex_);
+    if (pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0) {
+        return 0;
+    }
+    if (primary_down_ && !moved_beyond_slop_ && !swipe_consumed_ && !two_finger_seen_ &&
+        !long_press_active_) {
+        const int64_t remaining = (down_time_ms_ + kLongPressMs) - now_ms;
+        return static_cast<int32_t>(std::max<int64_t>(remaining, 1));
+    }
+    return -1;
+}
+
+void InputBackend::InputFlash() {
+    std::scoped_lock lock(mutex_);
+    pending_pulse_mask_ = 0;
+    pending_wheel_ = 0;
+    frame_down_ = 0;
+    frame_up_ = 0;
+    frame_state_ = 0;
+    frame_repeat_ = 0;
+    frame_wheel_ = 0;
+    prev_state_mask_ = 0;
+}
+
+bool InputBackend::InputGetCursIn() const {
+    std::scoped_lock lock(mutex_);
+    return curs_in_;
+}
+
+int32_t InputBackend::InputGetCursX() const {
+    std::scoped_lock lock(mutex_);
+    return curs_x_;
+}
+
+int32_t InputBackend::InputGetCursY() const {
+    std::scoped_lock lock(mutex_);
+    return curs_y_;
+}
+
+uint32_t InputBackend::InputGetDown() const {
+    std::scoped_lock lock(mutex_);
+    return frame_down_;
+}
+
+uint32_t InputBackend::InputGetUp() const {
+    std::scoped_lock lock(mutex_);
+    return frame_up_;
+}
+
+uint32_t InputBackend::InputGetState() const {
+    std::scoped_lock lock(mutex_);
+    return frame_state_;
+}
+
+uint32_t InputBackend::InputGetRepeat() const {
+    std::scoped_lock lock(mutex_);
+    return frame_repeat_;
+}
+
+int32_t InputBackend::InputGetWheel() const {
+    std::scoped_lock lock(mutex_);
+    return frame_wheel_;
+}
+
+void InputBackend::ControlMask(int32_t mask) {
+    std::scoped_lock lock(mutex_);
+    control_mask_ = static_cast<uint32_t>(mask);
+}
+
+void InputBackend::ControlPulse() {
+    // Frame-level input latching is driven by BeginFrame(); no-op here.
+}
+
+}  // namespace we

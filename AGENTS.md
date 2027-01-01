@@ -27,9 +27,14 @@ cmake --build build-host && ctest --test-dir build-host --output-on-failure
 clang-format -i $(find native/include native/src native/tests -name '*.h' -o -name '*.cpp')
 ./gradlew ktlintCheck
 
-# 4. Build Android APKs (main + companion asset packs)
+# 4. Build Android APKs (Debug or v2+v3 signed Release using ~/.config/white-eternity/keystore.properties)
 ./gradlew :app:assembleDebug :assets-graphics:assembleDebug :assets-audio:assembleDebug
+./gradlew :app:assembleRelease :assets-graphics:assembleRelease :assets-audio:assembleRelease
 ```
+
+## Release Signing & Overwrite Updates
+- Persistent Release Keystore lives **outside** Git at `~/.config/white-eternity/release.keystore` + `keystore.properties` (`chmod 600`; Gradle falls back to `WE_KEYSTORE_*` env vars or debug signing).
+- Verify signatures & 16 KiB alignment before publishing: `apksigner verify --verbose <apk>` (v2+v3 only, `v1=false`). Never rotate the keystore so Xiaomi `覆盖安装` preserves assets and saves.
 
 ## Critical Engine & Packaging Invariants
 - **Encoding split:** Asset keys (`GraphLoad`/`PartsLoad`/`AudioLoad`/`SoundLoad`/`Movie`/`GaijiLoad`) MUST stay raw CP932 with CP932-safe ASCII case-folding (`Cp932CaseFold`). Display text (`TextPrint`) decodes `CP932 → ui_strings_zh.json override → snow_sjis_to_chs.json (1,136 entries) → UTF-32` for LXGW WenKai.

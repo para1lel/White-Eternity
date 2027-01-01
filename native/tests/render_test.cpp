@@ -1,0 +1,423 @@
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "we/render/gles_renderer.h"
+#include "we/render/image_decoder.h"
+#include "we/render/scene_state.h"
+#include "we/render/text_renderer.h"
+#include "we/vfs.h"
+
+namespace we {
+namespace {
+
+namespace fs = std::filesystem;
+
+fs::path RepoRoot() {
+    fs::path p = fs::current_path();
+    for (int i = 0; i < 6; ++i) {
+        if (fs::exists(p / "AGENTS.md")) {
+            return p;
+        }
+        if (!p.has_parent_path() || p.parent_path() == p) {
+            break;
+        }
+        p = p.parent_path();
+    }
+    return fs::path("/home/dwchen/文档/White-Eternity");
+}
+
+std::shared_ptr<WepkArchive> MountPakFile(const fs::path& path) {
+    if (!fs::exists(path)) {
+        return nullptr;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return nullptr;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return nullptr;
+    }
+    auto arch = std::make_shared<WepkArchive>();
+    if (arch->MountFromFd(fd, 0, static_cast<uint64_t>(st.st_size), true) != StatusCode::kOk) {
+        return nullptr;
+    }
+    return arch;
+}
+
+std::vector<uint8_t> ReadFileBytes(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return {};
+    }
+    const auto sz = in.tellg();
+    if (sz <= 0) {
+        return {};
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    in.read(reinterpret_cast<char*>(buf.data()), sz);
+    return buf;
+}
+
+fs::path FindLxgwFont() {
+    if (const char* env = std::getenv("LXGW_WENKAI_FONT_DIR")) {
+        fs::path p = fs::path(env) / "LXGWWenKai-Regular.ttf";
+        if (fs::exists(p)) {
+            return p;
+        }
+    }
+    return {};
+}
+
+TEST(RenderViewportTest, AspectFitHandlesXiaomi20By9And4By3) {
+    // Xiaomi 2400x1080 (20:9) -> 1920x1080 centered with 240px pillarboxes
+    const ViewportFit xiaomi = ComputeAspectFitViewport(2400, 1080);
+    EXPECT_EQ(xiaomi.width, 1920);
+    EXPECT_EQ(xiaomi.height, 1080);
+    EXPECT_EQ(xiaomi.x, 240);
+    EXPECT_EQ(xiaomi.y, 0);
+
+    // Native 16:9
+    const ViewportFit fhd = ComputeAspectFitViewport(1920, 1080);
+    EXPECT_EQ(fhd.width, 1920);
+    EXPECT_EQ(fhd.height, 1080);
+    EXPECT_EQ(fhd.x, 0);
+    EXPECT_EQ(fhd.y, 0);
+
+    // 4:3 tablet 2048x1536 -> letterbox top/bottom
+    const ViewportFit tablet = ComputeAspectFitViewport(2048, 1536);
+    EXPECT_EQ(tablet.width, 2048);
+    EXPECT_EQ(tablet.height, 1152);
+    EXPECT_EQ(tablet.x, 0);
+    EXPECT_EQ(tablet.y, 192);
+}
+
+TEST(ImageLruCacheTest, EvictsLeastRecentlyUsedWithinBudget) {
+    ImageLruCache cache(100);  // 100-byte budget
+    auto make_img = [](uint8_t fill) {
+        auto img = std::make_shared<DecodedImage>();
+        img->width = 5;
+        img->height = 2;
+        img->format = PixelFormat::kRgba8;
+        img->pixels.assign(40, fill);  // 40 bytes each
+        return img;
+    };
+
+    cache.Put("a", 0, make_img(1));
+    cache.Put("b", 0, make_img(2));
+    EXPECT_EQ(cache.EntryCount(), 2U);
+    EXPECT_EQ(cache.CurrentBytes(), 80U);
+
+    // Touch "a" so "b" becomes LRU
+    ASSERT_NE(cache.Find("a", 0), nullptr);
+    EXPECT_EQ(cache.HitCount(), 1U);
+
+    // Inserting "c" (40 B) must evict "b", keeping "a" and "c"
+    cache.Put("c", 0, make_img(3));
+    EXPECT_EQ(cache.EntryCount(), 2U);
+    EXPECT_NE(cache.Find("a", 0), nullptr);
+    EXPECT_EQ(cache.Find("b", 0), nullptr);
+    EXPECT_NE(cache.Find("c", 0), nullptr);
+
+    cache.TrimToBytes(40);
+    EXPECT_LE(cache.CurrentBytes(), 40U);
+    cache.Clear();
+    EXPECT_EQ(cache.EntryCount(), 0U);
+    EXPECT_EQ(cache.CurrentBytes(), 0U);
+}
+
+TEST(ImageDecoderRealPaksTest, DecodeRealGraphicsAndPatchOverride) {
+    const fs::path assets = RepoRoot() / "build_assets";
+    auto ui_pak = MountPakFile(assets / "graphics" / "graphics_ui.pak");
+    auto bs_pak = MountPakFile(assets / "graphics" / "graphics_bs.pak");
+    auto cg_pak = MountPakFile(assets / "graphics" / "graphics_cg.pak");
+    auto patch_pak = MountPakFile(assets / "patch" / "patch.pak");
+    if (!ui_pak || !bs_pak || !cg_pak || !patch_pak) {
+        GTEST_SKIP() << "build_assets packs not present; skipping real-asset decode test";
+    }
+
+    // 1. Verify patch.pak (priority 1) overrides graphics_ui.pak (priority 2) for graph/opt_sheet1
+    LayeredVfs base_only;
+    base_only.AddArchive(2, ui_pak);
+    auto base_asset = base_only.Open("graph/opt_sheet1");
+    ASSERT_TRUE(base_asset.has_value());
+    auto base_img = DecodeAssetImage(*base_asset);
+    ASSERT_TRUE(base_img.has_value());
+    EXPECT_EQ(base_img->width, 1920U);
+    EXPECT_EQ(base_img->height, 1080U);
+
+    LayeredVfs layered;
+    layered.AddArchive(1, patch_pak);
+    layered.AddArchive(2, ui_pak);
+    layered.AddArchive(2, bs_pak);
+    layered.AddArchive(2, cg_pak);
+
+    auto patched_asset = layered.Open("graph/opt_sheet1");
+    ASSERT_TRUE(patched_asset.has_value());
+    auto patched_img = DecodeAssetImage(*patched_asset);
+    ASSERT_TRUE(patched_img.has_value());
+    EXPECT_EQ(patched_img->width, 1920U);
+    EXPECT_EQ(patched_img->height, 1080U);
+    EXPECT_NE(base_img->pixels, patched_img->pixels);  // Localized Chinese sheet differs from JP!
+
+    // 2. Verify kZstdR8 type=3 dissolve mask (1920x1080) & type=4 gaiji mask (binary 0/1)
+    auto diss_asset = layered.Open("graph/diss00");
+    ASSERT_TRUE(diss_asset.has_value());
+    auto diss_img = DecodeAssetImage(*diss_asset);
+    ASSERT_TRUE(diss_img.has_value());
+    EXPECT_EQ(diss_img->format, PixelFormat::kR8);
+    EXPECT_EQ(diss_img->width, 1920U);
+    EXPECT_EQ(diss_img->height, 1080U);
+    EXPECT_EQ(diss_img->pixels.size(), 1920U * 1080U);
+
+    auto gaiji_asset = layered.Open("graph/gaiji_ase");
+    ASSERT_TRUE(gaiji_asset.has_value());
+    auto gaiji_img = DecodeAssetImage(*gaiji_asset);
+    ASSERT_TRUE(gaiji_img.has_value());
+    EXPECT_EQ(gaiji_img->format, PixelFormat::kR8);
+    EXPECT_EQ(gaiji_img->nvsg_type, static_cast<uint8_t>(NvsgType::kBinaryGaijiMask));
+    EXPECT_EQ(gaiji_img->width, 156U);
+    EXPECT_EQ(gaiji_img->height, 156U);
+
+    // 3. Verify kWebPMultiFrame on-demand slice decode (frame 0 & last frame)
+    // Raw CP932 key: "graph_bs/CHR_アルビレオ_基_乗り_表情" (contains CP932 trail bytes 0x41..0x5A)
+    const std::string mf_key(
+        "graph_bs/CHR_"
+        "\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8_\x95\x5c\x8f\xee");
+    auto mf_asset = layered.Open(mf_key);
+    ASSERT_TRUE(mf_asset.has_value());
+    EXPECT_EQ(mf_asset->entry.codec, WepkCodec::kWebPMultiFrame);
+    ASSERT_GE(mf_asset->entry.frame_count, 2U);
+
+    auto f0 = DecodeAssetImage(*mf_asset, 0);
+    auto flast =
+        DecodeAssetImage(*mf_asset, static_cast<uint16_t>(mf_asset->entry.frame_count - 1));
+    ASSERT_TRUE(f0.has_value());
+    ASSERT_TRUE(flast.has_value());
+    EXPECT_EQ(f0->width, mf_asset->entry.width);
+    EXPECT_EQ(f0->height, mf_asset->entry.height);
+    EXPECT_EQ(flast->width, mf_asset->entry.width);
+    EXPECT_EQ(flast->height, mf_asset->entry.height);
+    EXPECT_NE(f0->pixels, flast->pixels);
+
+    // 4. Verify full 4K (3840x2160) CG decode from graphics_cg.pak
+    auto cg_asset = layered.Open("graph_vis/ICHIKA_e01a1");
+    ASSERT_TRUE(cg_asset.has_value());
+    auto cg_img = DecodeAssetImage(*cg_asset);
+    ASSERT_TRUE(cg_img.has_value());
+    EXPECT_EQ(cg_img->width, 3840U);
+    EXPECT_EQ(cg_img->height, 2160U);
+    EXPECT_EQ(cg_img->pixels.size(), 3840U * 2160U * 4U);
+}
+
+TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
+    const fs::path font_path = FindLxgwFont();
+    if (font_path.empty()) {
+        GTEST_SKIP() << "LXGW_WENKAI_FONT_DIR not set; skipping FreeType font test";
+    }
+    auto ttf = ReadFileBytes(font_path);
+    ASSERT_FALSE(ttf.empty());
+
+    TextRenderer tr;
+    ASSERT_TRUE(tr.LoadFontFromMemory(std::move(ttf)));
+    EXPECT_EQ(tr.TextFontName(0), "LXGW WenKai");
+
+    // Register a synthetic 16x16 binary gaiji mask for '汗' (U+6C57)
+    DecodedImage gaiji_mask;
+    gaiji_mask.width = 16;
+    gaiji_mask.height = 16;
+    gaiji_mask.format = PixelFormat::kR8;
+    gaiji_mask.nvsg_type = static_cast<uint8_t>(NvsgType::kBinaryGaijiMask);
+    gaiji_mask.pixels.assign(16U * 16U, 1);
+    size_t gpos = 0;
+    const uint32_t gaiji_cp = NextUtf8Codepoint("汗", gpos);
+    tr.RegisterGaiji(gaiji_cp, 36, gaiji_mask);
+
+    tr.SetPaletteColor(0, ColorRgba{255, 255, 255, 255});
+    tr.SetPaletteColor(1, ColorRgba{16, 24, 48, 255});
+    tr.TextBuff(0, 600, 240);
+    tr.TextSize(0, 36, 16);
+    tr.TextOutSize(0, 2, 1);
+    tr.TextShadowDist(0, 2);
+    tr.TextColor(0, 0, 1, 1);
+    tr.TextSpeed(0, 20);  // 20 chars/sec
+    tr.TextSuspendChr(0, "。、」");
+
+    tr.TextPrint(0, "星辰[ｒｕｎｅ|能力]汗~第二行。");
+    EXPECT_TRUE(tr.TextTest(0));
+    EXPECT_TRUE(tr.HasActiveReveals());
+
+    const TextBuffer* tb = tr.GetBuffer(0);
+    ASSERT_NE(tb, nullptr);
+    ASSERT_FALSE(tb->layout.empty());
+
+    // Check ruby positioned above base & newline advances Y & gaiji flagged
+    bool found_ruby = false;
+    bool found_gaiji = false;
+    int32_t min_y = 100000;
+    int32_t max_y = -100000;
+    int32_t ruby_y = 100000;
+    int32_t base_y = 0;
+    for (const auto& pg : tb->layout) {
+        if (pg.is_ruby) {
+            found_ruby = true;
+            ruby_y = std::min(ruby_y, pg.y);
+        } else {
+            min_y = std::min(min_y, pg.y);
+            max_y = std::max(max_y, pg.y);
+            if (pg.codepoint == 0x80FDU) {  // '能'
+                base_y = pg.y;
+            }
+        }
+        if (pg.is_gaiji) {
+            found_gaiji = true;
+        }
+    }
+    EXPECT_TRUE(found_ruby);
+    EXPECT_TRUE(found_gaiji);
+    EXPECT_LT(ruby_y, base_y);
+    EXPECT_GT(max_y, min_y);  // '~' forced second line!
+
+    // Advance typewriter halfway, then finish
+    EXPECT_TRUE(tr.Tick(200));  // ~4 chars revealed
+    EXPECT_TRUE(tr.TextTest(0));
+    EXPECT_TRUE(tr.Tick(2000));
+    EXPECT_FALSE(tr.TextTest(0));
+    EXPECT_FALSE(tr.HasActiveReveals());
+
+    // Prepare RGBA surface and verify non-transparent pixels were rasterized
+    const TextBuffer* rendered = tr.PrepareSurface(0);
+    ASSERT_NE(rendered, nullptr);
+    size_t non_empty_px = 0;
+    for (size_t i = 3; i < rendered->rgba_surface.size(); i += 4U) {
+        if (rendered->rgba_surface[i] > 0) {
+            ++non_empty_px;
+        }
+    }
+    EXPECT_GT(non_empty_px, 500U);
+
+    // Kinsoku check: narrow width forces wrap right before '。'; '。' must not start at margin_left
+    tr.TextBuff(1, 120, 200);
+    tr.TextSize(1, 36, 0);
+    tr.TextSpeed(1, 0);
+    tr.TextSuspendChr(1, "。");
+    tr.TextPrint(1, "一二三。");
+    const TextBuffer* kb = tr.GetBuffer(1);
+    ASSERT_NE(kb, nullptr);
+    for (const auto& pg : kb->layout) {
+        if (pg.codepoint == 0x3002U) {  // '。'
+            EXPECT_GT(pg.x, kb->margin_left);
+        }
+    }
+}
+
+TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
+    SceneState scene;
+    EXPECT_FALSE(scene.HasActiveAnimations());
+
+    // Palette + parent group + child tile + movie slot #292
+    scene.ColorSet(10, ColorRgba{64, 128, 255, 255});
+    scene.PrimSetXY(10, 100, 50);
+    scene.PrimSetAlpha(10, 200);
+    scene.PrimSetTile(11, 10, 20, 30, 400, 200);
+    scene.PrimGroupIn(11, 10);
+    scene.PrimSetBlend(11, BlendMode::kAdditive);
+
+    scene.PrimSetSprt(292, kMovieSpriteSlot, 0, 0);
+    scene.PrimSetWH(292, 1920, 1080);
+
+    auto list = scene.BuildDrawList();
+    ASSERT_EQ(list.size(), 2U);
+    EXPECT_EQ(list[0].prim_id, 11);
+    EXPECT_FLOAT_EQ(list[0].x, 120.0F);
+    EXPECT_FLOAT_EQ(list[0].y, 80.0F);
+    EXPECT_NEAR(list[0].alpha, 200.0F / 255.0F, 0.01F);
+    EXPECT_EQ(list[0].blend, BlendMode::kAdditive);
+    EXPECT_EQ(list[1].prim_id, 292);
+    EXPECT_TRUE(list[1].is_movie_slot);
+
+    // Capture software thumbnail (160x90) and verify blue tile pixels appear
+    auto thumb = scene.CaptureThumbnail(160, 90);
+    EXPECT_EQ(thumb.width, 160U);
+    EXPECT_EQ(thumb.height, 90U);
+    ASSERT_EQ(thumb.rgba.size(), 160U * 90U * 4U);
+    size_t blue_pixels = 0;
+    for (size_t i = 0; i < thumb.rgba.size(); i += 4U) {
+        if (thumb.rgba[i + 2] > 100) {
+            ++blue_pixels;
+        }
+    }
+    EXPECT_GT(blue_pixels, 20U);
+
+    // Start MotionMove + MotionAlpha -> HasActiveAnimations() == true
+    scene.MotionMove(11, 0, 0, 200, 100, 500, 0, 0);
+    scene.MotionAlpha(11, 0, 255, 500, 0, 0);
+    EXPECT_TRUE(scene.HasActiveAnimations());
+    EXPECT_TRUE(scene.MotionMoveTest(11));
+
+    scene.TickAnimations(250);
+    EXPECT_EQ(scene.GetPrimitive(11)->x, 100);
+    EXPECT_EQ(scene.GetPrimitive(11)->y, 50);
+    EXPECT_TRUE(scene.HasActiveAnimations());
+
+    // Negative dt_ms = Ctrl fast-forward skip completes motions immediately!
+    scene.TickAnimations(-1);
+    EXPECT_EQ(scene.GetPrimitive(11)->x, 200);
+    EXPECT_EQ(scene.GetPrimitive(11)->y, 100);
+    EXPECT_EQ(scene.GetPrimitive(11)->alpha, 255);
+    EXPECT_FALSE(scene.MotionMoveTest(11));
+    EXPECT_FALSE(scene.HasActiveAnimations());
+
+    // Dissolve lifecycle
+    DissolveParams dp;
+    dp.duration_ms = 400;
+    scene.DissolveStart(dp);
+    EXPECT_TRUE(scene.IsDissolveActive());
+    EXPECT_TRUE(scene.HasActiveAnimations());
+    scene.TickAnimations(200);
+    EXPECT_NEAR(scene.Dissolve().progress, 0.5F, 0.01F);
+    scene.TickAnimations(250);
+    EXPECT_FALSE(scene.IsDissolveActive());
+    EXPECT_FALSE(scene.HasActiveAnimations());
+
+    // Snow particle lifecycle
+    SnowParams sp;
+    sp.snow_id = 0;
+    sp.count = 40;
+    sp.p4 = 120;
+    scene.SnowConfigure(sp);
+    scene.SnowStart(0, 100);
+    EXPECT_TRUE(scene.HasActiveAnimations());
+    const float y0 = scene.SnowLayer(0).particles[0].y;
+    scene.TickAnimations(100);
+    EXPECT_NE(scene.SnowLayer(0).particles[0].y, y0);
+    scene.SnowStop(0, 0);
+    EXPECT_FALSE(scene.HasActiveAnimations());
+
+    // V3D Camera motion
+    scene.V3DMotion(50, -30, 100, 200, 0, 0);
+    EXPECT_TRUE(scene.V3DMotionTest());
+    EXPECT_TRUE(scene.HasActiveAnimations());
+    scene.TickAnimations(250);
+    EXPECT_FALSE(scene.V3DMotionTest());
+    EXPECT_FLOAT_EQ(scene.Camera().x, 50.0F);
+
+    // Clear redraw flag -> scene is completely static, ready for 0 FPS ALooper LTPO sleep!
+    scene.ClearRedrawFlag();
+    EXPECT_FALSE(scene.HasActiveAnimations());
+    EXPECT_FALSE(scene.NeedsRedraw());
+}
+
+}  // namespace
+}  // namespace we

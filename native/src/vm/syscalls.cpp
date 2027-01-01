@@ -1,0 +1,918 @@
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+
+#include "we/vm/fvp_vm.h"
+
+namespace we::vm {
+
+void FvpVm::BuildSyscallDispatchTable() {
+    syscall_ops_.clear();
+    if (program_ == nullptr) {
+        return;
+    }
+
+    static const std::unordered_map<std::string_view, SyscallOp> kNameMap = {
+        {"AudioLoad", SyscallOp::kAudioLoad},
+        {"AudioPlay", SyscallOp::kAudioPlay},
+        {"AudioSilentOn", SyscallOp::kAudioSilentOn},
+        {"AudioState", SyscallOp::kAudioState},
+        {"AudioStop", SyscallOp::kAudioStop},
+        {"AudioType", SyscallOp::kAudioType},
+        {"AudioVol", SyscallOp::kAudioVol},
+        {"ColorSet", SyscallOp::kColorSet},
+        {"ControlMask", SyscallOp::kControlMask},
+        {"ControlPulse", SyscallOp::kControlPulse},
+        {"CursorChange", SyscallOp::kCursorChange},
+        {"CursorMove", SyscallOp::kCursorMove},
+        {"CursorShow", SyscallOp::kCursorShow},
+        {"Debmess", SyscallOp::kDebmess},
+        {"Dissolve", SyscallOp::kDissolve},
+        {"DissolveWait", SyscallOp::kDissolveWait},
+        {"ExitDialog", SyscallOp::kExitDialog},
+        {"ExitMode", SyscallOp::kExitMode},
+        {"FlagGet", SyscallOp::kFlagGet},
+        {"FlagSet", SyscallOp::kFlagSet},
+        {"FloatToInt", SyscallOp::kFloatToInt},
+        {"GaijiLoad", SyscallOp::kGaijiLoad},
+        {"GraphLoad", SyscallOp::kGraphLoad},
+        {"GraphRGB", SyscallOp::kGraphRGB},
+        {"IntToText", SyscallOp::kIntToText},
+        {"HistoryGet", SyscallOp::kHistoryGet},
+        {"HistorySet", SyscallOp::kHistorySet},
+        {"InputFlash", SyscallOp::kInputFlash},
+        {"InputGetCursIn", SyscallOp::kInputGetCursIn},
+        {"InputGetCursX", SyscallOp::kInputGetCursX},
+        {"InputGetCursY", SyscallOp::kInputGetCursY},
+        {"InputGetDown", SyscallOp::kInputGetDown},
+        {"InputGetEvent", SyscallOp::kInputGetEvent},
+        {"InputGetRepeat", SyscallOp::kInputGetRepeat},
+        {"InputGetState", SyscallOp::kInputGetState},
+        {"InputGetUp", SyscallOp::kInputGetUp},
+        {"InputGetWheel", SyscallOp::kInputGetWheel},
+        {"InputSetClick", SyscallOp::kInputSetClick},
+        {"LipAnim", SyscallOp::kLipAnim},
+        {"LipSync", SyscallOp::kLipSync},
+        {"Load", SyscallOp::kLoad},
+        {"MenuMessSkip", SyscallOp::kMenuMessSkip},
+        {"MotionAlpha", SyscallOp::kMotionAlpha},
+        {"MotionAlphaStop", SyscallOp::kMotionAlphaStop},
+        {"MotionAlphaTest", SyscallOp::kMotionAlphaTest},
+        {"MotionAnim", SyscallOp::kMotionAnim},
+        {"MotionAnimStop", SyscallOp::kMotionAnimStop},
+        {"MotionAnimTest", SyscallOp::kMotionAnimTest},
+        {"MotionMove", SyscallOp::kMotionMove},
+        {"MotionMoveStop", SyscallOp::kMotionMoveStop},
+        {"MotionMoveTest", SyscallOp::kMotionMoveTest},
+        {"MotionMoveR", SyscallOp::kMotionMoveR},
+        {"MotionMoveRStop", SyscallOp::kMotionMoveRStop},
+        {"MotionMoveRTest", SyscallOp::kMotionMoveRTest},
+        {"MotionMoveS2", SyscallOp::kMotionMoveS2},
+        {"MotionMoveS2Stop", SyscallOp::kMotionMoveS2Stop},
+        {"MotionMoveS2Test", SyscallOp::kMotionMoveS2Test},
+        {"MotionMoveZ", SyscallOp::kMotionMoveZ},
+        {"MotionMoveZStop", SyscallOp::kMotionMoveZStop},
+        {"MotionMoveZTest", SyscallOp::kMotionMoveZTest},
+        {"MotionPause", SyscallOp::kMotionPause},
+        {"Movie", SyscallOp::kMovie},
+        {"MovieState", SyscallOp::kMovieState},
+        {"MovieStop", SyscallOp::kMovieStop},
+        {"PartsAssign", SyscallOp::kPartsAssign},
+        {"PartsLoad", SyscallOp::kPartsLoad},
+        {"PartsMotion", SyscallOp::kPartsMotion},
+        {"PartsMotionPause", SyscallOp::kPartsMotionPause},
+        {"PartsMotionStop", SyscallOp::kPartsMotionStop},
+        {"PartsMotionTest", SyscallOp::kPartsMotionTest},
+        {"PartsRGB", SyscallOp::kPartsRGB},
+        {"PartsSelect", SyscallOp::kPartsSelect},
+        {"PrimExitGroup", SyscallOp::kPrimExitGroup},
+        {"PrimGroupIn", SyscallOp::kPrimGroupIn},
+        {"PrimGroupMove", SyscallOp::kPrimGroupMove},
+        {"PrimGroupOut", SyscallOp::kPrimGroupOut},
+        {"PrimHit", SyscallOp::kPrimHit},
+        {"PrimSetAlpha", SyscallOp::kPrimSetAlpha},
+        {"PrimSetBlend", SyscallOp::kPrimSetBlend},
+        {"PrimSetDraw", SyscallOp::kPrimSetDraw},
+        {"PrimSetNull", SyscallOp::kPrimSetNull},
+        {"PrimSetOP", SyscallOp::kPrimSetOP},
+        {"PrimSetRS", SyscallOp::kPrimSetRS},
+        {"PrimSetRS2", SyscallOp::kPrimSetRS2},
+        {"PrimSetSnow", SyscallOp::kPrimSetSnow},
+        {"PrimSetSprt", SyscallOp::kPrimSetSprt},
+        {"PrimSetText", SyscallOp::kPrimSetText},
+        {"PrimSetTile", SyscallOp::kPrimSetTile},
+        {"PrimSetUV", SyscallOp::kPrimSetUV},
+        {"PrimSetWH", SyscallOp::kPrimSetWH},
+        {"PrimSetXY", SyscallOp::kPrimSetXY},
+        {"PrimSetZ", SyscallOp::kPrimSetZ},
+        {"Rand", SyscallOp::kRand},
+        {"SaveCreate", SyscallOp::kSaveCreate},
+        {"SaveThumbSize", SyscallOp::kSaveThumbSize},
+        {"SaveData", SyscallOp::kSaveData},
+        {"SaveWrite", SyscallOp::kSaveWrite},
+        {"Snow", SyscallOp::kSnow},
+        {"SnowStart", SyscallOp::kSnowStart},
+        {"SnowStop", SyscallOp::kSnowStop},
+        {"SoundLoad", SyscallOp::kSoundLoad},
+        {"SoundMasterVol", SyscallOp::kSoundMasterVol},
+        {"SoundPlay", SyscallOp::kSoundPlay},
+        {"SoundSilentOn", SyscallOp::kSoundSilentOn},
+        {"SoundStop", SyscallOp::kSoundStop},
+        {"SoundType", SyscallOp::kSoundType},
+        {"SoundTypeVol", SyscallOp::kSoundTypeVol},
+        {"SoundVol", SyscallOp::kSoundVol},
+        {"SysAtSkipName", SyscallOp::kSysAtSkipName},
+        {"SysProjFolder", SyscallOp::kSysProjFolder},
+        {"TextBuff", SyscallOp::kTextBuff},
+        {"TextClear", SyscallOp::kTextClear},
+        {"TextColor", SyscallOp::kTextColor},
+        {"TextFont", SyscallOp::kTextFont},
+        {"TextFontCount", SyscallOp::kTextFontCount},
+        {"TextFontGet", SyscallOp::kTextFontGet},
+        {"TextFontName", SyscallOp::kTextFontName},
+        {"TextFontSet", SyscallOp::kTextFontSet},
+        {"TextFormat", SyscallOp::kTextFormat},
+        {"TextFunction", SyscallOp::kTextFunction},
+        {"TextOutSize", SyscallOp::kTextOutSize},
+        {"TextPause", SyscallOp::kTextPause},
+        {"TextPos", SyscallOp::kTextPos},
+        {"TextPrint", SyscallOp::kTextPrint},
+        {"TextRepaint", SyscallOp::kTextRepaint},
+        {"TextShadowDist", SyscallOp::kTextShadowDist},
+        {"TextSize", SyscallOp::kTextSize},
+        {"TextSkip", SyscallOp::kTextSkip},
+        {"TextSpace", SyscallOp::kTextSpace},
+        {"TextSpeed", SyscallOp::kTextSpeed},
+        {"TextSuspendChr", SyscallOp::kTextSuspendChr},
+        {"TextTest", SyscallOp::kTextTest},
+        {"ThreadExit", SyscallOp::kThreadExit},
+        {"ThreadNext", SyscallOp::kThreadNext},
+        {"ThreadRaise", SyscallOp::kThreadRaise},
+        {"ThreadSleep", SyscallOp::kThreadSleep},
+        {"ThreadStart", SyscallOp::kThreadStart},
+        {"ThreadWait", SyscallOp::kThreadWait},
+        {"TimerGet", SyscallOp::kTimerGet},
+        {"TimerSet", SyscallOp::kTimerSet},
+        {"TimerSuspend", SyscallOp::kTimerSuspend},
+        {"TitleMenu", SyscallOp::kTitleMenu},
+        {"V3DMotion", SyscallOp::kV3DMotion},
+        {"V3DMotionPause", SyscallOp::kV3DMotionPause},
+        {"V3DMotionStop", SyscallOp::kV3DMotionStop},
+        {"V3DMotionTest", SyscallOp::kV3DMotionTest},
+        {"V3DSet", SyscallOp::kV3DSet},
+        {"WindowMode", SyscallOp::kWindowMode},
+    };
+
+    syscall_ops_.resize(program_->syscalls.size(), SyscallOp::kUnknown);
+    for (size_t i = 0; i < program_->syscalls.size(); ++i) {
+        const auto it = kNameMap.find(program_->syscalls[i].name);
+        if (it != kNameMap.end()) {
+            syscall_ops_[i] = it->second;
+        }
+    }
+}
+
+void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
+    ++stats_.syscalls_executed;
+    if (program_ == nullptr || syscall_id >= program_->syscalls.size()) {
+        ++stats_.unhandled_syscalls;
+        t.temp = MakeNull();
+        return;
+    }
+
+    const uint8_t argc = program_->syscalls[syscall_id].arg_count;
+    std::array<RawFvpValue, 20> a{};
+    const size_t avail = t.stack.size();
+    const size_t take = std::min<size_t>(argc, avail);
+    const size_t base = avail - take;
+    for (size_t i = 0; i < take && i < a.size(); ++i) {
+        a[i] = t.stack[base + i];
+    }
+    t.stack.resize(base);
+
+    t.temp = MakeNull();
+    const SyscallOp op =
+        syscall_id < syscall_ops_.size() ? syscall_ops_[syscall_id] : SyscallOp::kUnknown;
+    auto* ren = backends_.render;
+    auto* aud = backends_.audio;
+    auto* vid = backends_.video;
+    auto* inp = backends_.input;
+
+    switch (op) {
+        // ---- Audio (BGM / BGM2 / Voice / Voice_SV) ----
+        case SyscallOp::kAudioLoad:
+            if (aud != nullptr) {
+                aud->AudioLoad(AsInt(a[0]), ResolveRawString(a[1]));
+            }
+            return;
+        case SyscallOp::kAudioPlay:
+            if (aud != nullptr) {
+                aud->AudioPlay(AsInt(a[0]), IsTruthy(a[1]));
+            }
+            return;
+        case SyscallOp::kAudioSilentOn:
+            if (aud != nullptr) {
+                aud->AudioSilentOn(IsTruthy(a[0]));
+            }
+            return;
+        case SyscallOp::kAudioState:
+            t.temp = MakeInt(aud != nullptr ? aud->AudioState(AsInt(a[0])) : 0);
+            return;
+        case SyscallOp::kAudioStop:
+            if (aud != nullptr) {
+                aud->AudioStop(AsInt(a[0]), AsInt(a[1]));
+            }
+            return;
+        case SyscallOp::kAudioType:
+            if (aud != nullptr) {
+                aud->AudioType(AsInt(a[0]), static_cast<AudioCategory>(AsInt(a[1])));
+            }
+            return;
+        case SyscallOp::kAudioVol:
+            if (aud != nullptr) {
+                aud->AudioVol(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            }
+            return;
+
+        // ---- Sound Effects (SE / SE_Env / SE_Sys) ----
+        case SyscallOp::kSoundLoad:
+            if (aud != nullptr) {
+                aud->SoundLoad(AsInt(a[0]), ResolveRawString(a[1]));
+            }
+            return;
+        case SyscallOp::kSoundMasterVol:
+            if (aud != nullptr) {
+                aud->SoundMasterVol(AsInt(a[0]));
+            }
+            return;
+        case SyscallOp::kSoundPlay:
+            if (aud != nullptr) {
+                aud->SoundPlay(AsInt(a[0]), IsTruthy(a[1]), AsInt(a[2]));
+            }
+            return;
+        case SyscallOp::kSoundSilentOn:
+            if (aud != nullptr) {
+                aud->SoundSilentOn(IsTruthy(a[0]));
+            }
+            return;
+        case SyscallOp::kSoundStop:
+            if (aud != nullptr) {
+                aud->SoundStop(AsInt(a[0]), AsInt(a[1]));
+            }
+            return;
+        case SyscallOp::kSoundType:
+            if (aud != nullptr) {
+                aud->SoundType(AsInt(a[0]), static_cast<AudioCategory>(AsInt(a[1])));
+            }
+            return;
+        case SyscallOp::kSoundTypeVol:
+            if (aud != nullptr) {
+                aud->SoundTypeVol(static_cast<AudioCategory>(AsInt(a[0])), AsInt(a[1]));
+            }
+            return;
+        case SyscallOp::kSoundVol:
+            if (aud != nullptr) {
+                aud->SoundVol(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            }
+            return;
+
+        // ---- Palette / Graphics / Parts ----
+        case SyscallOp::kColorSet:
+            if (ren != nullptr) {
+                ren->ColorSet(AsInt(a[0]), ColorRgba{.r = static_cast<uint8_t>(AsInt(a[1])),
+                                                     .g = static_cast<uint8_t>(AsInt(a[2])),
+                                                     .b = static_cast<uint8_t>(AsInt(a[3])),
+                                                     .a = static_cast<uint8_t>(AsInt(a[4]))});
+            }
+            return;
+        case SyscallOp::kGraphLoad:
+            if (ren != nullptr) {
+                ren->GraphLoad(AsInt(a[0]), ResolveRawString(a[1]));
+            }
+            return;
+        case SyscallOp::kGraphRGB:
+            if (ren != nullptr) {
+                ren->GraphRgb(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kPartsAssign:
+            if (ren != nullptr) {
+                ren->PartsAssign(AsInt(a[0]), AsInt(a[1]));
+            }
+            return;
+        case SyscallOp::kPartsLoad:
+            if (ren != nullptr) {
+                ren->PartsLoad(AsInt(a[0]), ResolveRawString(a[1]));
+            }
+            return;
+        case SyscallOp::kPartsMotion:
+            if (ren != nullptr) {
+                ren->PartsMotion(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            }
+            return;
+        case SyscallOp::kPartsMotionPause:
+            if (ren != nullptr) {
+                ren->PartsMotionPause(AsInt(a[0]), IsTruthy(a[1]));
+            }
+            return;
+        case SyscallOp::kPartsMotionStop:
+            if (ren != nullptr) {
+                ren->PartsMotionStop(AsInt(a[0]));
+            }
+            return;
+        case SyscallOp::kPartsMotionTest:
+            t.temp = MakeBool(ren != nullptr && ren->PartsMotionTest(AsInt(a[0])));
+            return;
+        case SyscallOp::kPartsRGB:
+            if (ren != nullptr) {
+                ren->PartsRgb(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kPartsSelect:
+            if (ren != nullptr) {
+                ren->PartsSelect(AsInt(a[0]), AsInt(a[1]));
+            }
+            return;
+
+        // ---- Primitives ----
+        case SyscallOp::kPrimExitGroup:
+            if (ren != nullptr) ren->PrimExitGroup(AsInt(a[0]));
+            return;
+        case SyscallOp::kPrimGroupIn:
+            if (ren != nullptr) ren->PrimGroupIn(AsInt(a[0]), AsInt(a[1]));
+            return;
+        case SyscallOp::kPrimGroupMove:
+            if (ren != nullptr) ren->PrimGroupMove(AsInt(a[0]), AsInt(a[1]));
+            return;
+        case SyscallOp::kPrimGroupOut:
+            if (ren != nullptr) ren->PrimGroupOut(AsInt(a[0]));
+            return;
+        case SyscallOp::kPrimHit:
+            if (ren != nullptr) ren->PrimHit(AsInt(a[0]), IsTruthy(a[1]));
+            return;
+        case SyscallOp::kPrimSetAlpha:
+            if (ren != nullptr) ren->PrimSetAlpha(AsInt(a[0]), AsInt(a[1]));
+            return;
+        case SyscallOp::kPrimSetBlend:
+            if (ren != nullptr) {
+                ren->PrimSetBlend(AsInt(a[0]),
+                                  AsInt(a[1]) == 1 ? BlendMode::kAdditive : BlendMode::kNormal);
+            }
+            return;
+        case SyscallOp::kPrimSetDraw:
+            if (ren != nullptr) ren->PrimSetDraw(AsInt(a[0]), IsTruthy(a[1]));
+            return;
+        case SyscallOp::kPrimSetNull:
+            if (ren != nullptr) ren->PrimSetNull(AsInt(a[0]));
+            return;
+        case SyscallOp::kPrimSetOP:
+            if (ren != nullptr) ren->PrimSetOP(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kPrimSetRS:
+            if (ren != nullptr) ren->PrimSetRS(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kPrimSetRS2:
+            if (ren != nullptr) {
+                ren->PrimSetRS2(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kPrimSetSnow:
+            if (ren != nullptr) {
+                ren->PrimSetSnow(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kPrimSetSprt:
+            if (ren != nullptr) {
+                ren->PrimSetSprt(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kPrimSetText:
+            if (ren != nullptr) {
+                ren->PrimSetText(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kPrimSetTile:
+            if (ren != nullptr) {
+                ren->PrimSetTile(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                 AsInt(a[5]));
+            }
+            return;
+        case SyscallOp::kPrimSetUV:
+            if (ren != nullptr) ren->PrimSetUV(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kPrimSetWH:
+            if (ren != nullptr) ren->PrimSetWH(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kPrimSetXY:
+            if (ren != nullptr) ren->PrimSetXY(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kPrimSetZ:
+            if (ren != nullptr) ren->PrimSetZ(AsInt(a[0]), AsInt(a[1]));
+            return;
+
+        // ---- Motions / Dissolve / Snow / V3D ----
+        case SyscallOp::kMotionAlpha:
+            if (ren != nullptr) {
+                ren->MotionAlpha(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                 AsInt(a[5]));
+            }
+            return;
+        case SyscallOp::kMotionAlphaStop:
+            if (ren != nullptr) ren->MotionAlphaStop(AsInt(a[0]));
+            return;
+        case SyscallOp::kMotionAlphaTest:
+            t.temp = MakeBool(ren != nullptr && ren->MotionAlphaTest(AsInt(a[0])));
+            return;
+        case SyscallOp::kMotionAnim:
+            if (ren != nullptr) ren->MotionAnim(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            return;
+        case SyscallOp::kMotionAnimStop:
+            if (ren != nullptr) ren->MotionAnimStop(AsInt(a[0]));
+            return;
+        case SyscallOp::kMotionAnimTest:
+            t.temp = MakeBool(ren != nullptr && ren->MotionAnimTest(AsInt(a[0])));
+            return;
+        case SyscallOp::kMotionMove:
+            if (ren != nullptr) {
+                ren->MotionMove(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+            }
+            return;
+        case SyscallOp::kMotionMoveStop:
+            if (ren != nullptr) ren->MotionMoveStop(AsInt(a[0]));
+            return;
+        case SyscallOp::kMotionMoveTest:
+            t.temp = MakeBool(ren != nullptr && ren->MotionMoveTest(AsInt(a[0])));
+            return;
+        case SyscallOp::kMotionMoveR:
+            if (ren != nullptr) {
+                ren->MotionMoveR(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                 AsInt(a[5]));
+            }
+            return;
+        case SyscallOp::kMotionMoveRStop:
+            if (ren != nullptr) ren->MotionMoveRStop(AsInt(a[0]));
+            return;
+        case SyscallOp::kMotionMoveRTest:
+            t.temp = MakeBool(ren != nullptr && ren->MotionMoveRTest(AsInt(a[0])));
+            return;
+        case SyscallOp::kMotionMoveS2:
+            if (ren != nullptr) {
+                ren->MotionMoveS2(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                  AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+            }
+            return;
+        case SyscallOp::kMotionMoveS2Stop:
+            if (ren != nullptr) ren->MotionMoveS2Stop(AsInt(a[0]));
+            return;
+        case SyscallOp::kMotionMoveS2Test:
+            t.temp = MakeBool(ren != nullptr && ren->MotionMoveS2Test(AsInt(a[0])));
+            return;
+        case SyscallOp::kMotionMoveZ:
+            if (ren != nullptr) {
+                ren->MotionMoveZ(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                 AsInt(a[5]));
+            }
+            return;
+        case SyscallOp::kMotionMoveZStop:
+            if (ren != nullptr) ren->MotionMoveZStop(AsInt(a[0]));
+            return;
+        case SyscallOp::kMotionMoveZTest:
+            t.temp = MakeBool(ren != nullptr && ren->MotionMoveZTest(AsInt(a[0])));
+            return;
+        case SyscallOp::kMotionPause:
+            if (ren != nullptr) ren->MotionPause(AsInt(a[0]), IsTruthy(a[1]));
+            return;
+
+        case SyscallOp::kDissolve:
+            if (ren != nullptr) {
+                DissolveParams dp;
+                dp.type = AsInt(a[0]);
+                dp.mask_path_cp932 = ResolveRawString(a[1]);
+                dp.duration_ms = AsInt(a[2]);
+                dp.p3 = AsInt(a[3]);
+                dp.p4 = AsInt(a[4]);
+                dp.p5 = AsInt(a[5]);
+                dp.p6 = AsInt(a[6]);
+                ren->DissolveStart(dp);
+            }
+            return;
+        case SyscallOp::kDissolveWait:
+            if (ren != nullptr && ren->IsDissolveActive()) {
+                t.waiting_dissolve = true;
+                t.yielded = true;
+            }
+            return;
+
+        case SyscallOp::kSnow:
+            if (ren != nullptr) {
+                SnowParams sp;
+                sp.snow_id = AsInt(a[0]);
+                sp.graph_slot = AsInt(a[1]);
+                sp.count = AsInt(a[2]);
+                sp.p3 = AsInt(a[3]);
+                sp.p4 = AsInt(a[4]);
+                sp.p5 = AsInt(a[5]);
+                sp.p6 = AsInt(a[6]);
+                sp.p7 = AsInt(a[7]);
+                sp.p8 = AsInt(a[8]);
+                sp.p9 = AsInt(a[9]);
+                sp.p10 = AsInt(a[10]);
+                sp.p11 = AsInt(a[11]);
+                sp.p12 = AsInt(a[12]);
+                sp.p13 = AsInt(a[13]);
+                sp.p14 = AsInt(a[14]);
+                sp.p15 = AsInt(a[15]);
+                sp.p16 = AsInt(a[16]);
+                sp.p17 = AsInt(a[17]);
+                ren->SnowConfigure(sp);
+            }
+            return;
+        case SyscallOp::kSnowStart:
+            if (ren != nullptr) ren->SnowStart(AsInt(a[0]), AsInt(a[1]));
+            return;
+        case SyscallOp::kSnowStop:
+            if (ren != nullptr) ren->SnowStop(AsInt(a[0]), AsInt(a[1]));
+            return;
+
+        case SyscallOp::kV3DSet:
+            if (ren != nullptr) ren->V3DSet(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kV3DMotion:
+            if (ren != nullptr) {
+                ren->V3DMotion(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                               AsInt(a[5]));
+            }
+            return;
+        case SyscallOp::kV3DMotionPause:
+            if (ren != nullptr) ren->V3DMotionPause(IsTruthy(a[0]));
+            return;
+        case SyscallOp::kV3DMotionStop:
+            if (ren != nullptr) ren->V3DMotionStop();
+            return;
+        case SyscallOp::kV3DMotionTest:
+            t.temp = MakeBool(ren != nullptr && ren->V3DMotionTest());
+            return;
+
+        // ---- Video (Movie / meffect) ----
+        case SyscallOp::kMovie: {
+            const bool ok = vid != nullptr && vid->MovieOpen(ResolveRawString(a[0]), AsInt(a[1]));
+            t.temp = MakeInt(ok ? 1 : 0);
+            return;
+        }
+        case SyscallOp::kMovieState:
+            t.temp = MakeInt(vid != nullptr ? vid->MovieState(AsInt(a[0])) : 1);
+            return;
+        case SyscallOp::kMovieStop:
+            if (vid != nullptr) vid->MovieStop();
+            return;
+
+        // ---- Text Engine ----
+        case SyscallOp::kGaijiLoad:
+            if (ren != nullptr) {
+                // Gaiji char stays CP932->UTF-8 (NOT snow-remapped) so '怒'/'汗'/'汁'/'ハ' match!
+                const std::string ch_utf8 = TextDecoder::DecodeCp932ToUtf8(ResolveRawString(a[0]));
+                ren->GaijiLoad(ch_utf8, AsInt(a[1]), ResolveRawString(a[2]));
+            }
+            return;
+        case SyscallOp::kTextBuff:
+            if (ren != nullptr) ren->TextBuff(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kTextClear:
+            if (ren != nullptr) ren->TextClear(AsInt(a[0]));
+            return;
+        case SyscallOp::kTextColor:
+            if (ren != nullptr) {
+                ren->TextColor(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kTextFont:
+            if (ren != nullptr) ren->TextFont(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kTextFontCount:
+            t.temp = MakeInt(ren != nullptr ? ren->TextFontCount() : 1);
+            return;
+        case SyscallOp::kTextFontGet:
+            t.temp = MakeInt(ren != nullptr ? ren->TextFontGet() : 0);
+            return;
+        case SyscallOp::kTextFontName: {
+            const std::string fname =
+                ren != nullptr ? ren->TextFontName(AsInt(a[0])) : std::string("LXGW WenKai");
+            t.temp = AllocDynString(fname);
+            return;
+        }
+        case SyscallOp::kTextFontSet:
+            if (ren != nullptr) ren->TextFontSet(AsInt(a[0]));
+            return;
+        case SyscallOp::kTextFormat:
+            if (ren != nullptr) {
+                ren->TextFormat(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                                AsInt(a[5]), AsInt(a[6]));
+            }
+            return;
+        case SyscallOp::kTextFunction:
+            if (ren != nullptr) {
+                ren->TextFunction(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            }
+            return;
+        case SyscallOp::kTextOutSize:
+            if (ren != nullptr) ren->TextOutSize(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kTextPause:
+            if (ren != nullptr) ren->TextPause(AsInt(a[0]), IsTruthy(a[1]));
+            return;
+        case SyscallOp::kTextPos:
+            if (ren != nullptr) ren->TextPos(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kTextPrint: {
+            const int32_t slot = AsInt(a[0]);
+            const std::string decoded = ResolveDisplayString(a[1]);
+            if (ren != nullptr) {
+                ren->TextPrint(slot, decoded);
+            }
+            // Verified at WhiteEternity_FHD.exe 0x43cb56..0x43cb9d:
+            // If arg1 is a ConstString (tag == 4), mark its HCB byte offset in read_bitset
+            // and return Bool(true) if previously unread, Null/false if already read!
+            if (static_cast<ValueTag>(a[1].tag) == ValueTag::kConstStr) {
+                const bool was_unread = global_save_.MarkTextRead(a[1].payload);
+                t.temp = MakeBool(was_unread);
+            }
+            return;
+        }
+        case SyscallOp::kTextRepaint:
+            if (ren != nullptr) ren->TextRepaint();
+            return;
+        case SyscallOp::kTextShadowDist:
+            if (ren != nullptr) ren->TextShadowDist(AsInt(a[0]), AsInt(a[1]));
+            return;
+        case SyscallOp::kTextSize:
+            if (ren != nullptr) ren->TextSize(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kTextSkip:
+            if (ren != nullptr) ren->TextSkip(AsInt(a[0]), IsTruthy(a[1]));
+            return;
+        case SyscallOp::kTextSpace:
+            if (ren != nullptr) ren->TextSpace(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kTextSpeed:
+            if (ren != nullptr) ren->TextSpeed(AsInt(a[0]), AsInt(a[1]));
+            return;
+        case SyscallOp::kTextSuspendChr:
+            if (ren != nullptr) ren->TextSuspendChr(AsInt(a[0]), ResolveDisplayString(a[1]));
+            return;
+        case SyscallOp::kTextTest:
+            t.temp = MakeBool(ren != nullptr && ren->TextTest(AsInt(a[0])));
+            return;
+
+        // ---- Input & Control ----
+        case SyscallOp::kControlMask:
+            if (inp != nullptr) inp->ControlMask(AsInt(a[0]));
+            return;
+        case SyscallOp::kControlPulse:
+            if (inp != nullptr) inp->ControlPulse();
+            return;
+        case SyscallOp::kInputFlash:
+            if (inp != nullptr) inp->InputFlash();
+            return;
+        case SyscallOp::kInputGetCursIn:
+            t.temp = MakeBool(inp != nullptr && inp->InputGetCursIn());
+            return;
+        case SyscallOp::kInputGetCursX:
+            t.temp = MakeInt(inp != nullptr ? inp->InputGetCursX() : 0);
+            return;
+        case SyscallOp::kInputGetCursY:
+            t.temp = MakeInt(inp != nullptr ? inp->InputGetCursY() : 0);
+            return;
+        case SyscallOp::kInputGetDown:
+            t.temp = MakeInt(inp != nullptr ? static_cast<int32_t>(inp->InputGetDown()) : 0);
+            return;
+        case SyscallOp::kInputGetUp:
+            t.temp = MakeInt(inp != nullptr ? static_cast<int32_t>(inp->InputGetUp()) : 0);
+            return;
+        case SyscallOp::kInputGetState:
+            t.temp = MakeInt(inp != nullptr ? static_cast<int32_t>(inp->InputGetState()) : 0);
+            return;
+        case SyscallOp::kInputGetRepeat:
+            t.temp = MakeInt(inp != nullptr ? static_cast<int32_t>(inp->InputGetRepeat()) : 0);
+            return;
+        case SyscallOp::kInputGetWheel:
+            t.temp = MakeInt(inp != nullptr ? inp->InputGetWheel() : 0);
+            return;
+        case SyscallOp::kInputGetEvent:
+        case SyscallOp::kInputSetClick:
+            return;
+
+        // ---- Cursor / Window / Exit / System ----
+        case SyscallOp::kCursorChange:
+            if (ren != nullptr) ren->CursorChange(AsInt(a[0]));
+            return;
+        case SyscallOp::kCursorMove:
+            if (ren != nullptr) ren->CursorMove(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            return;
+        case SyscallOp::kCursorShow:
+            if (ren != nullptr) ren->CursorShow(IsTruthy(a[0]));
+            return;
+        case SyscallOp::kWindowMode:
+            t.temp = MakeInt(ren != nullptr ? ren->WindowMode(AsInt(a[0])) : 1);
+            return;
+        case SyscallOp::kExitMode:
+            exit_mode_ = AsInt(a[0]);
+            if (exit_mode_ == 4) {
+                exit_requested_ = true;
+            }
+            return;
+        case SyscallOp::kExitDialog:
+            return;
+        case SyscallOp::kTitleMenu:
+            in_title_menu_ = IsTruthy(a[0]);
+            return;
+        case SyscallOp::kSysProjFolder:
+            proj_folder_ = ResolveRawString(a[0]);
+            return;
+        case SyscallOp::kSysAtSkipName:
+        case SyscallOp::kMenuMessSkip:
+        case SyscallOp::kDebmess:
+            return;
+
+        // ---- Utilities & Flags & History ----
+        case SyscallOp::kFloatToInt:
+            t.temp = MakeInt(static_cast<int32_t>(AsFloat(a[0])));
+            return;
+        case SyscallOp::kIntToText: {
+            const int32_t val = AsInt(a[0]);
+            const int32_t digits = std::clamp(AsInt(a[1]), 0, 16);
+            char buf[32];
+            if (digits > 0) {
+                std::snprintf(buf, sizeof(buf), "%0*d", digits, val);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%d", val);
+            }
+            t.temp = AllocDynString(std::string(buf));
+            return;
+        }
+        case SyscallOp::kRand:
+            t.temp = MakeInt(static_cast<int32_t>(rng_() & 0x7FFFFFFFu));
+            return;
+        case SyscallOp::kFlagGet: {
+            const int32_t idx = AsInt(a[0]);
+            if (idx >= 0 && std::cmp_less(idx, kSystemFlagsCount)) {
+                t.temp = MakeInt(static_cast<int32_t>(global_save_.system_flags[idx]));
+            }
+            return;
+        }
+        case SyscallOp::kFlagSet: {
+            const int32_t idx = AsInt(a[0]);
+            if (idx >= 0 && std::cmp_less(idx, kSystemFlagsCount)) {
+                global_save_.system_flags[idx] = static_cast<uint32_t>(AsInt(a[1]));
+            }
+            return;
+        }
+        case SyscallOp::kHistoryGet: {
+            const int32_t idx = AsInt(a[0]);
+            const int32_t field = AsInt(a[1]);
+            const auto it = history_.find(idx);
+            if (it != history_.end()) {
+                const auto fit = it->second.fields.find(field);
+                if (fit != it->second.fields.end()) {
+                    t.temp = fit->second;
+                }
+            }
+            return;
+        }
+        case SyscallOp::kHistorySet: {
+            const int32_t field = AsInt(a[0]);
+            // Push / record field on current history head (index 0)
+            history_[0].fields[field] = a[1];
+            return;
+        }
+
+        // ---- Save / Load ----
+        case SyscallOp::kSaveThumbSize:
+            global_save_.save_thumb_width = std::max(1, AsInt(a[0]));
+            global_save_.save_thumb_height = std::max(1, AsInt(a[1]));
+            return;
+        case SyscallOp::kSaveCreate: {
+            const int32_t slot = AsInt(a[1]);
+            SlotSaveData snap = CaptureSlotSnapshot(slot);
+            snap.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
+            pending_saves_[slot] = std::move(snap);
+            return;
+        }
+        case SyscallOp::kSaveWrite: {
+            const int32_t slot = AsInt(a[0]);
+            if (backends_.save != nullptr) {
+                const auto it = pending_saves_.find(slot);
+                SlotSaveData snap =
+                    it != pending_saves_.end() ? it->second : CaptureSlotSnapshot(slot);
+                std::vector<uint8_t> bytes;
+                if (SaveFormat::SerializeSlotSave(snap, bytes) == StatusCode::kOk) {
+                    (void)backends_.save->WriteSlotSave(slot, bytes);
+                }
+                (void)FlushGlobalSave();
+            }
+            return;
+        }
+        case SyscallOp::kSaveData: {
+            const int32_t cmd = AsInt(a[0]);
+            const int32_t slot = AsInt(a[1]);
+            // cmd == 0: check slot exists; cmd == 1: delete/copy/update metadata
+            if (cmd == 0) {
+                const bool exists = backends_.save != nullptr && backends_.save->SlotExists(slot);
+                t.temp = MakeBool(exists);
+            } else if (cmd == 2 && backends_.save != nullptr) {
+                (void)backends_.save->DeleteSlotSave(slot);
+            } else {
+                const bool exists = backends_.save != nullptr && backends_.save->SlotExists(slot);
+                t.temp = MakeInt(exists ? 1 : 0);
+            }
+            return;
+        }
+        case SyscallOp::kLoad: {
+            const int32_t slot = AsInt(a[0]);
+            if (backends_.save != nullptr) {
+                std::vector<uint8_t> bytes;
+                if (backends_.save->ReadSlotSave(slot, bytes) == StatusCode::kOk) {
+                    SlotSaveData snap;
+                    if (SaveFormat::ParseSlotSave(bytes, snap) == StatusCode::kOk) {
+                        (void)RestoreSlotSnapshot(snap);
+                        t.yielded = true;
+                        t.temp = MakeBool(true);
+                        return;
+                    }
+                }
+            }
+            t.temp = MakeBool(false);
+            return;
+        }
+
+        // ---- Cooperative Threads & Timers ----
+        case SyscallOp::kThreadStart: {
+            const int32_t slot = AsInt(a[0]);
+            const auto pc = static_cast<uint32_t>(AsInt(a[1]));
+            if (slot >= 0 && std::cmp_less(slot, kMaxThreads) && pc < program_->bytecode.size()) {
+                Thread& nt = threads_[slot];
+                nt = Thread{};
+                nt.active = true;
+                nt.pc = pc;
+            }
+            return;
+        }
+        case SyscallOp::kThreadExit: {
+            const int32_t target = a[0].tag == static_cast<uint8_t>(ValueTag::kNull)
+                                       ? static_cast<int32_t>(tid)
+                                       : AsInt(a[0]);
+            if (target >= 0 && std::cmp_less(target, kMaxThreads)) {
+                threads_[target].active = false;
+                threads_[target].yielded = true;
+            }
+            return;
+        }
+        case SyscallOp::kThreadNext:
+            t.yielded = true;
+            return;
+        case SyscallOp::kThreadWait:
+        case SyscallOp::kThreadSleep:
+            t.wait_ms = std::max(0, AsInt(a[0]));
+            t.yielded = true;
+            return;
+        case SyscallOp::kThreadRaise:
+            if (const int32_t target = AsInt(a[0]);
+                target >= 0 && std::cmp_less(target, kMaxThreads)) {
+                threads_[target].wait_ms = 0;
+            }
+            return;
+
+        case SyscallOp::kTimerSet:
+            timers_[AsInt(a[0])] = AsInt(a[1]);
+            return;
+        case SyscallOp::kTimerGet: {
+            const auto it = timers_.find(AsInt(a[0]));
+            t.temp = MakeInt(it != timers_.end() ? it->second : 0);
+            return;
+        }
+        case SyscallOp::kTimerSuspend:
+            timers_suspended_ = IsTruthy(a[0]);
+            return;
+
+        // ---- Unused LipSync (safe stubs) ----
+        case SyscallOp::kLipAnim:
+            if (ren != nullptr) {
+                ren->LipAnim(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
+                             AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+            }
+            return;
+        case SyscallOp::kLipSync:
+            if (ren != nullptr) ren->LipSync(AsInt(a[0]), AsInt(a[1]));
+            return;
+
+        case SyscallOp::kUnknown:
+            ++stats_.unhandled_syscalls;
+            return;
+    }
+}
+
+}  // namespace we::vm

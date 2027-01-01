@@ -8,21 +8,28 @@ plugins {
 
 val keystoreProps =
     Properties().apply {
-        val f = rootProject.file("keystore.properties")
-        if (f.exists()) {
-            f.inputStream().use { load(it) }
-        }
+        val candidates =
+            listOf(
+                file(
+                    "${System.getProperty("user.home")}/.config/white-eternity/keystore.properties",
+                ),
+                rootProject.file("keystore.properties"),
+            )
+        candidates.firstOrNull { it.exists() }?.inputStream()?.use { load(it) }
     }
 
 val generatedAssetsDir = layout.buildDirectory.dir("generated/we-assets")
 
-val stageRuntimeAssets by tasks.registering(Copy::class) {
+val stageRuntimeAssets by tasks.registering(Sync::class) {
     val lxgwDir = System.getenv("LXGW_WENKAI_FONT_DIR")
     if (!lxgwDir.isNullOrBlank()) {
         val regularFont = file("$lxgwDir/LXGWWenKai-Regular.ttf")
         if (regularFont.exists()) {
             from(regularFont) {
                 into("fonts")
+                filePermissions {
+                    unix("0644")
+                }
             }
         }
     }
@@ -30,6 +37,9 @@ val stageRuntimeAssets by tasks.registering(Copy::class) {
     if (patchDir.isDirectory) {
         from(patchDir) {
             into("patch")
+            filePermissions {
+                unix("0644")
+            }
         }
     }
     into(generatedAssetsDir)
@@ -88,7 +98,8 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig =
                 signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(

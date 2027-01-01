@@ -1,10 +1,16 @@
 #include "we/engine_api.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace we {
 
-Engine::Engine(EngineConfig config) : config_(std::move(config)) {}
+Engine::Engine(EngineConfig config)
+    : config_(std::move(config)), scene_(&vfs_, config_.image_cache_bytes), audio_(&vfs_) {
+    if (!config_.saves_dir.empty()) {
+        save_backend_ = std::make_unique<AndroidSaveBackend>(config_.saves_dir);
+    }
+}
 
 StatusCode Engine::Initialize() noexcept {
     initialized_ = true;
@@ -12,19 +18,111 @@ StatusCode Engine::Initialize() noexcept {
     return StatusCode::kOk;
 }
 
+StatusCode Engine::InitializeFromBuffers(EngineBootBuffers buffers) {
+    if (buffers.hcb_bytes.empty()) {
+        return StatusCode::kInvalidArgument;
+    }
+
+    vm::HcbProgram parsed;
+    const StatusCode parse_status = vm::HcbLoader::Parse(buffers.hcb_bytes, parsed);
+    if (parse_status != StatusCode::kOk) {
+        return parse_status;
+    }
+
+    if (!buffers.snow_sjis_to_chs_json.empty()) {
+        const StatusCode st = text_decoder_.LoadSnowRemapJson(buffers.snow_sjis_to_chs_json);
+        if (st != StatusCode::kOk) {
+            return st;
+        }
+    }
+    if (!buffers.l10n_strings_json.empty()) {
+        const StatusCode st = text_decoder_.LoadL10nOverridesJson(buffers.l10n_strings_json);
+        if (st != StatusCode::kOk) {
+            return st;
+        }
+    }
+    if (!buffers.font_ttf_bytes.empty()) {
+        (void)scene_.Text().LoadFontFromMemory(std::move(buffers.font_ttf_bytes));
+    }
+
+    program_ = std::move(parsed);
+    const vm::VmBackends backends{
+        .render = &scene_,
+        .audio = &audio_,
+        .video = &video_,
+        .input = &input_,
+        .save = save_backend_.get(),
+    };
+    vm_ = std::make_unique<vm::FvpVm>(&program_, backends, &text_decoder_);
+    const StatusCode reset_status = vm_->Reset();
+    if (reset_status != StatusCode::kOk) {
+        vm_.reset();
+        return reset_status;
+    }
+
+    initialized_ = true;
+    dirty_ = true;
+    return StatusCode::kOk;
+}
+
 void Engine::Shutdown() noexcept {
+    if (vm_ != nullptr && save_backend_ != nullptr) {
+        (void)vm_->FlushGlobalSave();
+    }
+    video_.MovieStop();
     initialized_ = false;
     dirty_ = false;
+}
+
+void Engine::MountArchive(uint8_t priority, std::shared_ptr<WepkArchive> archive) {
+    vfs_.AddArchive(priority, std::move(archive));
+}
+
+void Engine::SetSavesDir(std::string saves_dir) {
+    config_.saves_dir = std::move(saves_dir);
+    if (!config_.saves_dir.empty()) {
+        save_backend_ = std::make_unique<AndroidSaveBackend>(config_.saves_dir);
+    } else {
+        save_backend_.reset();
+    }
+}
+
+void Engine::SetVideoHooks(VideoBackend::PlatformHooks hooks) {
+    video_.SetHooks(std::move(hooks));
+}
+
+void Engine::SetThumbnailCallback(SceneState::ThumbnailCallback cb) {
+    scene_.SetThumbnailCallback(std::move(cb));
+}
+
+void Engine::NotifyVideoFrame() noexcept {
+    video_.NotifyFrameAvailable();
+    scene_.SetVideoFrameActive(true);
+    dirty_ = true;
 }
 
 void Engine::OnTouch(const TouchInputEvent& /*event*/) noexcept {
     dirty_ = true;
 }
 
-RenderMode Engine::Tick(double /*dt_ms*/) noexcept {
+RenderMode Engine::Tick(double dt_ms) noexcept {
     if (!initialized_) {
         return RenderMode::kIdleStatic;
     }
+
+    if (vm_ != nullptr) {
+        const auto clamped_dt = static_cast<int32_t>(std::clamp(dt_ms, 0.0, 50.0));
+        (void)vm_->StepFrame(clamped_dt);
+
+        const bool video_frame = video_.ConsumeFrameAvailable();
+        scene_.SetVideoFrameActive(video_.IsPlaying());
+
+        const bool active =
+            dirty_ || video_frame || scene_.NeedsRedraw() || input_.HasPendingInput();
+        dirty_ = false;
+        return active ? RenderMode::kActiveAnimating : RenderMode::kIdleStatic;
+    }
+
     if (dirty_) {
         dirty_ = false;
         return RenderMode::kActiveAnimating;
@@ -32,8 +130,12 @@ RenderMode Engine::Tick(double /*dt_ms*/) noexcept {
     return RenderMode::kIdleStatic;
 }
 
+bool Engine::HasExitRequested() const noexcept {
+    return vm_ != nullptr && vm_->HasExitRequested();
+}
+
 const char* Engine::VersionString() noexcept {
-    return "WhiteEternity-Native-0.1.0";
+    return "WhiteEternity-Native-1.0.0";
 }
 
 }  // namespace we

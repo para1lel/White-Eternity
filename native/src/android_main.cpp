@@ -1,37 +1,468 @@
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <android/asset_manager.h>
+#include <android/input.h>
 #include <android/log.h>
 #include <game-activity/native_app_glue/android_native_app_glue.h>
+#include <jni.h>
 #include <oboe/Oboe.h>
 #include <swappy/swappyGL.h>
 
+// GLES2/gl2ext.h requires GL types from GLES3/gl3.h above.
+#include <GLES2/gl2ext.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "we/audio/oboe_driver.h"
 #include "we/engine_api.h"
+#include "we/render/gles_renderer.h"
 
 namespace {
 
 constexpr const char* kLogTag = "WhiteEternity";
+constexpr int32_t kIdleVmTimerPollMs = 100;
 
-struct AppContext {
+int64_t NowMonotonicMs() noexcept {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+bool ReadAndroidAsset(AAssetManager* mgr, const char* path, std::vector<uint8_t>& out) {
+    if (mgr == nullptr || path == nullptr) {
+        return false;
+    }
+    AAsset* asset = AAssetManager_open(mgr, path, AASSET_MODE_BUFFER);
+    if (asset == nullptr) {
+        return false;
+    }
+    const off64_t len = AAsset_getLength64(asset);
+    if (len < 0) {
+        AAsset_close(asset);
+        return false;
+    }
+    out.resize(static_cast<size_t>(len));
+    size_t offset = 0;
+    while (offset < out.size()) {
+        const int n = AAsset_read(asset, out.data() + offset, out.size() - offset);
+        if (n <= 0) {
+            break;
+        }
+        offset += static_cast<size_t>(n);
+    }
+    AAsset_close(asset);
+    out.resize(offset);
+    return !out.empty();
+}
+
+struct JniVideoBridge {
+    JavaVM* vm = nullptr;
+    jobject global_ref = nullptr;
+    jmethodID open_mid = nullptr;
+    jmethodID state_mid = nullptr;
+    jmethodID stop_mid = nullptr;
+    jmethodID bind_tex_mid = nullptr;
+    jmethodID update_tex_mid = nullptr;
+    jmethodID get_matrix_mid = nullptr;
+
+    void Clear(JNIEnv* env) {
+        if (global_ref != nullptr && env != nullptr) {
+            env->DeleteGlobalRef(global_ref);
+        }
+        global_ref = nullptr;
+        open_mid = nullptr;
+        state_mid = nullptr;
+        stop_mid = nullptr;
+        bind_tex_mid = nullptr;
+        update_tex_mid = nullptr;
+        get_matrix_mid = nullptr;
+    }
+
+    JNIEnv* AttachThread(bool& did_attach) const {
+        did_attach = false;
+        if (vm == nullptr) {
+            return nullptr;
+        }
+        JNIEnv* env = nullptr;
+        if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+            return env;
+        }
+        if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            did_attach = true;
+            return env;
+        }
+        return nullptr;
+    }
+
+    void DetachIfNeeded(bool did_attach) const {
+        if (did_attach && vm != nullptr) {
+            vm->DetachCurrentThread();
+        }
+    }
+
+    void BindTexture(uint32_t tex_id) const {
+        bool attached = false;
+        JNIEnv* env = AttachThread(attached);
+        if (env != nullptr && global_ref != nullptr && bind_tex_mid != nullptr) {
+            env->CallVoidMethod(global_ref, bind_tex_mid, static_cast<jint>(tex_id));
+        }
+        DetachIfNeeded(attached);
+    }
+
+    bool UpdateTextureAndMatrix(std::array<float, 16>& out_matrix) const {
+        bool attached = false;
+        JNIEnv* env = AttachThread(attached);
+        if (env == nullptr || global_ref == nullptr || update_tex_mid == nullptr) {
+            DetachIfNeeded(attached);
+            return false;
+        }
+        const jboolean updated = env->CallBooleanMethod(global_ref, update_tex_mid);
+        if (updated == JNI_TRUE && get_matrix_mid != nullptr) {
+            auto* arr = static_cast<jfloatArray>(env->CallObjectMethod(global_ref, get_matrix_mid));
+            if (arr != nullptr) {
+                if (env->GetArrayLength(arr) >= 16) {
+                    env->GetFloatArrayRegion(arr, 0, 16, out_matrix.data());
+                }
+                env->DeleteLocalRef(arr);
+            }
+        }
+        DetachIfNeeded(attached);
+        return updated == JNI_TRUE;
+    }
+};
+
+struct NativeRuntime {
+    std::mutex mutex;
     we::Engine engine{we::EngineConfig{}};
+    we::OboeAudioDriver oboe_driver{&engine.Audio()};
+    JniVideoBridge jni_video;
+    ALooper* main_looper = nullptr;
+    std::atomic<bool> wake_requested{true};
+    int32_t mounted_pack_count = 0;
+    bool assets_bootstrapped = false;
+
+    void WakeLooper() noexcept {
+        wake_requested.store(true);
+        std::scoped_lock lock(mutex);
+        if (main_looper != nullptr) {
+            ALooper_wake(main_looper);
+        }
+    }
+};
+
+NativeRuntime& GetRuntime() {
+    static NativeRuntime runtime;
+    return runtime;
+}
+
+struct EglDisplayState {
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLSurface surface = EGL_NO_SURFACE;
+    EGLContext context = EGL_NO_CONTEXT;
+    int32_t width = 0;
+    int32_t height = 0;
+    bool swappy_initialized = false;
+
+    bool Init(android_app* app) {
+        if (app->window == nullptr) {
+            return false;
+        }
+        display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
+            return false;
+        }
+        const EGLint attribs[] = {
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE,
+            EGL_WINDOW_BIT,
+            EGL_RED_SIZE,
+            8,
+            EGL_GREEN_SIZE,
+            8,
+            EGL_BLUE_SIZE,
+            8,
+            EGL_ALPHA_SIZE,
+            8,
+            EGL_NONE,
+        };
+        EGLConfig config = nullptr;
+        EGLint num_configs = 0;
+        if (!eglChooseConfig(display, attribs, &config, 1, &num_configs) || num_configs <= 0) {
+            Shutdown();
+            return false;
+        }
+        surface = eglCreateWindowSurface(display, config, app->window, nullptr);
+        const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+        context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs);
+        if (surface == EGL_NO_SURFACE || context == EGL_NO_CONTEXT ||
+            !eglMakeCurrent(display, surface, surface, context)) {
+            Shutdown();
+            return false;
+        }
+        eglQuerySurface(display, surface, EGL_WIDTH, &width);
+        eglQuerySurface(display, surface, EGL_HEIGHT, &height);
+
+        JNIEnv* env = nullptr;
+        if (app->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env != nullptr) {
+            if (SwappyGL_init(env, app->activity->javaGameActivity)) {
+                SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS);
+                swappy_initialized = true;
+            }
+        }
+        return true;
+    }
+
+    void Swap() const {
+        if (display == EGL_NO_DISPLAY || surface == EGL_NO_SURFACE) {
+            return;
+        }
+        if (swappy_initialized) {
+            SwappyGL_swap(display, surface);
+        } else {
+            eglSwapBuffers(display, surface);
+        }
+    }
+
+    void Shutdown() {
+        if (swappy_initialized) {
+            SwappyGL_destroy();
+            swappy_initialized = false;
+        }
+        if (display != EGL_NO_DISPLAY) {
+            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            if (context != EGL_NO_CONTEXT) {
+                eglDestroyContext(display, context);
+            }
+            if (surface != EGL_NO_SURFACE) {
+                eglDestroySurface(display, surface);
+            }
+            eglTerminate(display);
+        }
+        display = EGL_NO_DISPLAY;
+        surface = EGL_NO_SURFACE;
+        context = EGL_NO_CONTEXT;
+        width = 0;
+        height = 0;
+    }
+};
+
+struct AppLoopContext {
+    EglDisplayState egl;
+    we::GlesRenderer renderer;
+    uint32_t video_oes_tex = 0;
+    std::array<float, 16> video_st_matrix{
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    bool has_window = false;
+    bool resumed = false;
     bool running = true;
 };
 
+void BootstrapGameFromAssets(android_app* app) {
+    auto& rt = GetRuntime();
+    if (rt.assets_bootstrapped) {
+        return;
+    }
+
+    AAssetManager* mgr = app->activity->assetManager;
+    std::vector<uint8_t> hcb_bytes;
+    std::vector<uint8_t> snow_bytes;
+    std::vector<uint8_t> l10n_bytes;
+    std::vector<uint8_t> font_bytes;
+
+    const bool has_hcb = ReadAndroidAsset(mgr, "patch/WhiteEternity.hcb", hcb_bytes);
+    (void)ReadAndroidAsset(mgr, "tables/snow_sjis_to_chs.json", snow_bytes);
+    (void)ReadAndroidAsset(mgr, "tables/l10n_strings.json", l10n_bytes);
+    (void)ReadAndroidAsset(mgr, "fonts/LXGWWenKai-Regular.ttf", font_bytes);
+
+    if (!has_hcb) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "patch/WhiteEternity.hcb absent in APK; running idle engine mode");
+        (void)rt.engine.Initialize();
+        rt.assets_bootstrapped = true;
+        return;
+    }
+
+    const std::string_view snow_sv(reinterpret_cast<const char*>(snow_bytes.data()),
+                                   snow_bytes.size());
+    const std::string_view l10n_sv(reinterpret_cast<const char*>(l10n_bytes.data()),
+                                   l10n_bytes.size());
+
+    const we::StatusCode st = rt.engine.InitializeFromBuffers(we::EngineBootBuffers{
+        .hcb_bytes = hcb_bytes,
+        .snow_sjis_to_chs_json = snow_sv,
+        .l10n_strings_json = l10n_sv,
+        .font_ttf_bytes = std::move(font_bytes),
+    });
+
+    if (st == we::StatusCode::kOk) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "WhiteEternity VM booted: hcb=%zu B, snow=%zu, l10n=%zu, font=%s, "
+                            "packs=%d",
+                            hcb_bytes.size(), rt.engine.TextDecoder().SnowMapSize(),
+                            rt.engine.TextDecoder().L10nOverrideCount(),
+                            rt.engine.Scene().Text().IsFontLoaded() ? "ok" : "missing",
+                            rt.mounted_pack_count);
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "Engine::InitializeFromBuffers failed (code=%d)", static_cast<int>(st));
+        (void)rt.engine.Initialize();
+    }
+    rt.assets_bootstrapped = true;
+}
+
+void CreateVideoOesTexture(AppLoopContext& ctx) {
+    if (ctx.video_oes_tex != 0) {
+        return;
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    ctx.video_oes_tex = tex;
+    GetRuntime().jni_video.BindTexture(tex);
+}
+
+void DestroyVideoOesTexture(AppLoopContext& ctx) {
+    if (ctx.video_oes_tex != 0) {
+        GetRuntime().jni_video.BindTexture(0);
+        const GLuint tex = ctx.video_oes_tex;
+        glDeleteTextures(1, &tex);
+        ctx.video_oes_tex = 0;
+    }
+}
+
+void ProcessGameActivityInputs(android_app* app) {
+    android_input_buffer* ib = android_app_swap_input_buffers(app);
+    if (ib == nullptr) {
+        return;
+    }
+    auto& rt = GetRuntime();
+    const int64_t now = NowMonotonicMs();
+
+    for (uint64_t i = 0; i < ib->motionEventsCount; ++i) {
+        const GameActivityMotionEvent& ev = ib->motionEvents[i];
+        const int32_t action = ev.action & AMOTION_EVENT_ACTION_MASK;
+        const int32_t ptr_idx = (ev.action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                                AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+        if (ev.pointerCount == 0) {
+            continue;
+        }
+        const int32_t safe_idx =
+            (ptr_idx >= 0 && static_cast<uint32_t>(ptr_idx) < ev.pointerCount) ? ptr_idx : 0;
+        const GameActivityPointerAxes& ptr = ev.pointers[safe_idx];
+        const float px = GameActivityPointerAxes_getX(&ptr);
+        const float py = GameActivityPointerAxes_getY(&ptr);
+
+        switch (action) {
+            case AMOTION_EVENT_ACTION_DOWN:
+            case AMOTION_EVENT_ACTION_POINTER_DOWN:
+                rt.engine.Input().OnTouchDown(ptr.id, px, py, static_cast<int32_t>(ev.pointerCount),
+                                              now);
+                rt.wake_requested.store(true);
+                break;
+            case AMOTION_EVENT_ACTION_MOVE:
+                rt.engine.Input().OnTouchMove(ptr.id, px, py, now);
+                rt.wake_requested.store(true);
+                break;
+            case AMOTION_EVENT_ACTION_UP:
+            case AMOTION_EVENT_ACTION_POINTER_UP:
+                rt.engine.Input().OnTouchUp(ptr.id, px, py,
+                                            static_cast<int32_t>(ev.pointerCount) - 1, now);
+                rt.wake_requested.store(true);
+                break;
+            case AMOTION_EVENT_ACTION_CANCEL:
+                rt.engine.Input().OnTouchCancel();
+                rt.wake_requested.store(true);
+                break;
+            default:
+                break;
+        }
+    }
+    android_app_clear_motion_events(ib);
+    android_app_clear_key_events(ib);
+}
+
 void HandleAppCmd(android_app* app, int32_t cmd) {
-    auto* ctx = static_cast<AppContext*>(app->userData);
+    auto* ctx = static_cast<AppLoopContext*>(app->userData);
     if (ctx == nullptr) {
         return;
     }
+    auto& rt = GetRuntime();
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
-            if (app->window != nullptr) {
-                __android_log_print(ANDROID_LOG_INFO, kLogTag, "Window initialized (%s, Oboe %s)",
-                                    we::Engine::VersionString(), oboe::getVersionText());
-                (void)ctx->engine.Initialize();
+            if (ctx->egl.Init(app)) {
+                ctx->has_window = true;
+                if (ctx->renderer.OnSurfaceCreated()) {
+                    ctx->renderer.OnSurfaceChanged(ctx->egl.width, ctx->egl.height);
+                    CreateVideoOesTexture(*ctx);
+                }
+                rt.engine.Input().SetSurfaceSize(ctx->egl.width, ctx->egl.height);
+                rt.engine.SetThumbnailCallback(
+                    [ctx](uint32_t w, uint32_t h) { return ctx->renderer.CaptureThumbnail(w, h); });
+                BootstrapGameFromAssets(app);
+                __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                    "EGL3+Swappy+GlesRenderer ready %dx%d (%s, Oboe %s, packs=%d)",
+                                    ctx->egl.width, ctx->egl.height, we::Engine::VersionString(),
+                                    oboe::getVersionText(), rt.mounted_pack_count);
+                rt.wake_requested.store(true);
             }
             break;
         case APP_CMD_TERM_WINDOW:
-            ctx->engine.Shutdown();
+            rt.engine.SetThumbnailCallback(nullptr);
+            DestroyVideoOesTexture(*ctx);
+            ctx->renderer.OnSurfaceDestroyed();
+            ctx->has_window = false;
+            ctx->egl.Shutdown();
+            break;
+        case APP_CMD_RESUME:
+            ctx->resumed = true;
+            if (!rt.oboe_driver.IsRunning()) {
+                (void)rt.oboe_driver.Start();
+            } else {
+                rt.oboe_driver.Resume();
+            }
+            rt.wake_requested.store(true);
+            break;
+        case APP_CMD_PAUSE:
+            ctx->resumed = false;
+            rt.oboe_driver.Pause();
+            if (rt.engine.Vm() != nullptr) {
+                (void)rt.engine.Vm()->FlushGlobalSave();
+            }
+            break;
+        case APP_CMD_LOW_MEMORY:
+            rt.engine.Scene().TrimMemory(64ULL * 1024 * 1024);
+            if (ctx->has_window) {
+                ctx->renderer.TrimVram(64ULL * 1024 * 1024);
+            }
+            break;
+        case APP_CMD_WINDOW_RESIZED:
+            if (ctx->has_window) {
+                eglQuerySurface(ctx->egl.display, ctx->egl.surface, EGL_WIDTH, &ctx->egl.width);
+                eglQuerySurface(ctx->egl.display, ctx->egl.surface, EGL_HEIGHT, &ctx->egl.height);
+                ctx->renderer.OnSurfaceChanged(ctx->egl.width, ctx->egl.height);
+                rt.engine.Input().SetSurfaceSize(ctx->egl.width, ctx->egl.height);
+                rt.wake_requested.store(true);
+            }
             break;
         case APP_CMD_DESTROY:
             ctx->running = false;
+            rt.engine.Shutdown();
+            rt.oboe_driver.Stop();
             break;
         default:
             break;
@@ -40,18 +471,148 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
 
 }  // namespace
 
-extern "C" void android_main(android_app* app) {
-    AppContext ctx;
+extern "C" {
+
+JNIEXPORT void JNICALL Java_com_whiteeternity_game_MainActivity_nativeConfigureRuntime(
+    JNIEnv* env, jobject /*thiz*/, jstring saves_dir_j, jobject video_bridge_obj) {
+    auto& rt = GetRuntime();
+    std::scoped_lock lock(rt.mutex);
+
+    if (saves_dir_j != nullptr) {
+        const char* chars = env->GetStringUTFChars(saves_dir_j, nullptr);
+        if (chars != nullptr) {
+            rt.engine.SetSavesDir(std::string(chars));
+            env->ReleaseStringUTFChars(saves_dir_j, chars);
+        }
+    }
+
+    rt.jni_video.Clear(env);
+    if (video_bridge_obj != nullptr) {
+        (void)env->GetJavaVM(&rt.jni_video.vm);
+        rt.jni_video.global_ref = env->NewGlobalRef(video_bridge_obj);
+        jclass cls = env->GetObjectClass(video_bridge_obj);
+        if (cls != nullptr) {
+            rt.jni_video.open_mid = env->GetMethodID(cls, "openMovie", "(Ljava/lang/String;I)Z");
+            rt.jni_video.state_mid = env->GetMethodID(cls, "getMovieState", "(I)I");
+            rt.jni_video.stop_mid = env->GetMethodID(cls, "stopMovie", "()V");
+            rt.jni_video.bind_tex_mid = env->GetMethodID(cls, "bindExternalTexture", "(I)V");
+            rt.jni_video.update_tex_mid = env->GetMethodID(cls, "updateTextureOnGlThread", "()Z");
+            rt.jni_video.get_matrix_mid = env->GetMethodID(cls, "getTransformMatrix", "()[F");
+            env->DeleteLocalRef(cls);
+        }
+
+        rt.engine.SetVideoHooks(we::VideoBackend::PlatformHooks{
+            .open_fn = [&rt](const std::string& mp4_name, int32_t flags) -> bool {
+                bool attached = false;
+                JNIEnv* jenv = rt.jni_video.AttachThread(attached);
+                if (jenv == nullptr || rt.jni_video.global_ref == nullptr ||
+                    rt.jni_video.open_mid == nullptr) {
+                    rt.jni_video.DetachIfNeeded(attached);
+                    return false;
+                }
+                jstring jname = jenv->NewStringUTF(mp4_name.c_str());
+                const jboolean res = jenv->CallBooleanMethod(rt.jni_video.global_ref,
+                                                             rt.jni_video.open_mid, jname, flags);
+                jenv->DeleteLocalRef(jname);
+                rt.jni_video.DetachIfNeeded(attached);
+                return res == JNI_TRUE;
+            },
+            .state_fn = [&rt](int32_t mode) -> int32_t {
+                bool attached = false;
+                JNIEnv* jenv = rt.jni_video.AttachThread(attached);
+                if (jenv == nullptr || rt.jni_video.global_ref == nullptr ||
+                    rt.jni_video.state_mid == nullptr) {
+                    rt.jni_video.DetachIfNeeded(attached);
+                    return 1;
+                }
+                const jint res =
+                    jenv->CallIntMethod(rt.jni_video.global_ref, rt.jni_video.state_mid, mode);
+                rt.jni_video.DetachIfNeeded(attached);
+                return static_cast<int32_t>(res);
+            },
+            .stop_fn =
+                [&rt]() {
+                    bool attached = false;
+                    JNIEnv* jenv = rt.jni_video.AttachThread(attached);
+                    if (jenv != nullptr && rt.jni_video.global_ref != nullptr &&
+                        rt.jni_video.stop_mid != nullptr) {
+                        jenv->CallVoidMethod(rt.jni_video.global_ref, rt.jni_video.stop_mid);
+                    }
+                    rt.jni_video.DetachIfNeeded(attached);
+                },
+        });
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_whiteeternity_game_MainActivity_nativeMountWepkFd(
+    JNIEnv* /*env*/, jobject /*thiz*/, jint priority, jint fd, jlong start_offset, jlong length) {
+    auto& rt = GetRuntime();
+    auto archive = std::make_shared<we::WepkArchive>();
+    const we::StatusCode st = archive->MountFromFd(
+        static_cast<int>(fd), static_cast<uint64_t>(start_offset), static_cast<uint64_t>(length),
+        /*take_ownership=*/true);
+    if (st != we::StatusCode::kOk) {
+        return JNI_FALSE;
+    }
+    std::scoped_lock lock(rt.mutex);
+    rt.engine.MountArchive(static_cast<uint8_t>(priority), std::move(archive));
+    ++rt.mounted_pack_count;
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_whiteeternity_game_MainActivity_nativeNotifyVideoFrame(JNIEnv* /*env*/, jobject /*thiz*/) {
+    auto& rt = GetRuntime();
+    rt.engine.NotifyVideoFrame();
+    rt.WakeLooper();
+}
+
+JNIEXPORT void JNICALL
+Java_com_whiteeternity_game_MainActivity_nativeOnBackPressed(JNIEnv* /*env*/, jobject /*thiz*/) {
+    auto& rt = GetRuntime();
+    rt.engine.Input().OnBackPressed();
+    rt.WakeLooper();
+}
+
+void android_main(android_app* app) {
+    auto& rt = GetRuntime();
+    {
+        std::scoped_lock lock(rt.mutex);
+        rt.main_looper = app->looper;
+    }
+
+    AppLoopContext ctx;
     app->userData = &ctx;
     app->onAppCmd = HandleAppCmd;
 
-    // Reference SwappyGL symbol to verify Prefab linkage at scaffold stage.
-    (void)SwappyGL_isEnabled();
+    int64_t last_tick_ms = NowMonotonicMs();
+    we::RenderMode mode = we::RenderMode::kActiveAnimating;
 
+    // Demand-driven hybrid render loop:
+    // - ACTIVE_ANIMATING: poll non-blocking (0 ms), render via GlesRenderer, SwappyGL_swap (60 Hz).
+    // - IDLE_STATIC: skip GL rendering & eglSwapBuffers(), sleep in ALooper_pollOnce so Xiaomi
+    //   LTPO OLED drops to 1-10 Hz and GPU stays at 0% while reading.
     while (ctx.running && !app->destroyRequested) {
+        const int64_t now_ms = NowMonotonicMs();
+        const bool animating =
+            ctx.has_window && ctx.resumed &&
+            (mode == we::RenderMode::kActiveAnimating || rt.wake_requested.exchange(false) ||
+             rt.engine.Scene().NeedsRedraw() || rt.engine.Input().HasPendingInput());
+
+        int timeout_ms = -1;
+        if (animating) {
+            timeout_ms = 0;
+        } else if (ctx.has_window && ctx.resumed) {
+            const int32_t gesture_ms = rt.engine.Input().NextWakeupMs(now_ms);
+            if (gesture_ms >= 0) {
+                timeout_ms = std::min(gesture_ms, kIdleVmTimerPollMs);
+            } else if (rt.engine.IsGameLoaded()) {
+                timeout_ms = kIdleVmTimerPollMs;
+            }
+        }
+
         int events = 0;
         android_poll_source* source = nullptr;
-        const int timeout_ms = ctx.engine.IsInitialized() ? 16 : -1;
         while (ALooper_pollOnce(timeout_ms, nullptr, &events, reinterpret_cast<void**>(&source)) >=
                0) {
             if (source != nullptr) {
@@ -61,9 +622,55 @@ extern "C" void android_main(android_app* app) {
                 ctx.running = false;
                 break;
             }
+            timeout_ms = 0;
         }
-        (void)ctx.engine.Tick(16.67);
+
+        if (!ctx.running || !ctx.has_window || !ctx.resumed) {
+            continue;
+        }
+
+        ProcessGameActivityInputs(app);
+
+        const int64_t tick_ms = NowMonotonicMs();
+        const double dt_ms = static_cast<double>(std::min<int64_t>(tick_ms - last_tick_ms, 50));
+        last_tick_ms = tick_ms;
+
+        rt.engine.Input().BeginFrame(tick_ms);
+        mode = rt.engine.Tick(dt_ms);
+        rt.engine.Input().EndFrame();
+
+        if (rt.engine.HasExitRequested()) {
+            GameActivity_finish(app->activity);
+            ctx.running = false;
+            break;
+        }
+
+        bool video_updated = false;
+        if (ctx.video_oes_tex != 0 && rt.engine.Video().IsPlaying()) {
+            video_updated = rt.jni_video.UpdateTextureAndMatrix(ctx.video_st_matrix);
+        }
+
+        const bool must_draw = animating || video_updated ||
+                               mode == we::RenderMode::kActiveAnimating ||
+                               rt.engine.Scene().NeedsRedraw();
+        if (must_draw && ctx.renderer.IsReady()) {
+            ctx.renderer.RenderFrame(rt.engine.Scene(),
+                                     rt.engine.Video().IsPlaying() ? ctx.video_oes_tex : 0,
+                                     ctx.video_st_matrix.data());
+            rt.engine.Scene().ClearRedrawFlag();
+            ctx.egl.Swap();
+        }
     }
 
-    ctx.engine.Shutdown();
+    DestroyVideoOesTexture(ctx);
+    ctx.renderer.OnSurfaceDestroyed();
+    ctx.egl.Shutdown();
+    rt.engine.Shutdown();
+    rt.oboe_driver.Stop();
+    {
+        std::scoped_lock lock(rt.mutex);
+        rt.main_looper = nullptr;
+    }
 }
+
+}  // extern "C"

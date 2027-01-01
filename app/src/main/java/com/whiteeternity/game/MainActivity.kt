@@ -1,15 +1,58 @@
 package com.whiteeternity.game
 
 import android.os.Bundle
+import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.google.androidgamesdk.GameActivity
+import java.io.File
 
 class MainActivity : GameActivity() {
+    private lateinit var assetMount: AssetPackMount
+    private lateinit var videoBridge: VideoPlayerBridge
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        assetMount = AssetPackMount(this)
+        videoBridge =
+            VideoPlayerBridge(assetMount) {
+                nativeNotifyVideoFrame()
+            }
+
+        val savesDir = File(filesDir, "saves").apply { mkdirs() }
+        nativeConfigureRuntime(savesDir.absolutePath, videoBridge)
+
+        for (mount in assetMount.openAllMounts()) {
+            nativeMountWepkFd(mount.priority, mount.fd, mount.startOffset, mount.length)
+        }
+
         super.onCreate(savedInstanceState)
         applyImmersiveMode()
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    nativeOnBackPressed()
+                }
+            },
+        )
+    }
+
+    override fun onPause() {
+        videoBridge.pause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyImmersiveMode()
+        videoBridge.resume()
+    }
+
+    override fun onDestroy() {
+        videoBridge.release()
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -26,6 +69,22 @@ class MainActivity : GameActivity() {
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
+
+    private external fun nativeConfigureRuntime(
+        savesDir: String,
+        videoBridge: VideoPlayerBridge,
+    )
+
+    private external fun nativeMountWepkFd(
+        priority: Int,
+        fd: Int,
+        startOffset: Long,
+        length: Long,
+    ): Boolean
+
+    private external fun nativeNotifyVideoFrame()
+
+    private external fun nativeOnBackPressed()
 
     companion object {
         init {

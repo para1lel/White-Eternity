@@ -73,6 +73,7 @@ if(WE_BUILD_TESTS AND NOT ANDROID)
 
     add_executable(we_core_tests
         tests/wepk_test.cpp
+        tests/engine_integration_test.cpp
     )
 
     target_link_libraries(we_core_tests PRIVATE
