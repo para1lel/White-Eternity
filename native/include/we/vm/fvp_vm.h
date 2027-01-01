@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -312,7 +313,14 @@ class FvpVm {
 
     // Backlog history ring buffer & save slot staging
     std::unordered_map<int32_t, HistoryEntry> history_;
-    std::unordered_map<int32_t, SlotSaveData> pending_saves_;
+    std::optional<SlotSaveData> pending_save_;
+    std::string pending_save_title_cp932_;
+    std::string pending_save_comment_cp932_;
+    std::string pending_save_extra_cp932_;
+    bool pending_save_capture_ = false;
+    uint32_t pending_save_caller_tid_ = 0;
+    std::optional<int32_t> pending_save_write_slot_;
+    bool load_triggered_ = false;
     GlobalSaveData global_save_;
 
     std::mt19937 rng_{std::random_device{}()};

@@ -89,6 +89,9 @@ struct SlotSaveData {
     uint64_t timestamp_unix = 0;
     std::string caption_utf8;
     std::string location_utf8;
+    std::string title_cp932;    // SaveCreate(0, str) -> SaveData(4, slot)
+    std::string comment_cp932;  // SaveCreate(1, str) -> SaveData(5, slot)
+    std::string extra_cp932;    // SaveCreate(2, str) -> SaveData(6, slot)
     SaveThumbnail thumbnail;
     std::vector<RawFvpValue> volatile_globals;  // G[0..1866]
     std::vector<std::string> dyn_strings;       // Raw CP932 dynamic strings

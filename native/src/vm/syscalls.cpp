@@ -808,40 +808,150 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             global_save_.save_thumb_height = std::max(1, AsInt(a[1]));
             return;
         case SyscallOp::kSaveCreate: {
-            const int32_t slot = AsInt(a[1]);
-            SlotSaveData snap = CaptureSlotSnapshot(slot);
-            snap.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
-            pending_saves_[slot] = std::move(snap);
+            const int32_t cmd = AsInt(a[0]);
+            if (cmd == 0) {
+                pending_save_title_cp932_ = ResolveRawString(a[1]);
+                if (pending_save_.has_value()) {
+                    pending_save_->title_cp932 = pending_save_title_cp932_;
+                }
+            } else if (cmd == 1) {
+                pending_save_comment_cp932_ = ResolveRawString(a[1]);
+                if (pending_save_.has_value()) {
+                    pending_save_->comment_cp932 = pending_save_comment_cp932_;
+                }
+            } else if (cmd == 2) {
+                pending_save_extra_cp932_ = ResolveRawString(a[1]);
+                if (pending_save_.has_value()) {
+                    pending_save_->extra_cp932 = pending_save_extra_cp932_;
+                }
+            } else if (cmd == 3) {
+                // Defer snapshot capture to end of current StepFrame() (after ThreadNext yields).
+                // arg1 == Null stages into pending_save_; integer arg1 also writes to that slot.
+                pending_save_capture_ = true;
+                pending_save_caller_tid_ = tid;
+                if (a[1].tag != static_cast<uint8_t>(ValueTag::kNull)) {
+                    pending_save_write_slot_ = AsInt(a[1]);
+                } else {
+                    pending_save_write_slot_.reset();
+                }
+            }
             return;
         }
         case SyscallOp::kSaveWrite: {
             const int32_t slot = AsInt(a[0]);
-            if (backends_.save != nullptr) {
-                const auto it = pending_saves_.find(slot);
-                SlotSaveData snap =
-                    it != pending_saves_.end() ? it->second : CaptureSlotSnapshot(slot);
-                std::vector<uint8_t> bytes;
-                if (SaveFormat::SerializeSlotSave(snap, bytes) == StatusCode::kOk) {
-                    (void)backends_.save->WriteSlotSave(slot, bytes);
+            if (pending_save_.has_value()) {
+                if (backends_.save != nullptr) {
+                    SlotSaveData snap = *pending_save_;
+                    snap.slot_id = slot;
+                    snap.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
+                    std::vector<uint8_t> bytes;
+                    if (SaveFormat::SerializeSlotSave(snap, bytes) == StatusCode::kOk) {
+                        (void)backends_.save->WriteSlotSave(slot, bytes);
+                    }
+                    (void)FlushGlobalSave();
                 }
-                (void)FlushGlobalSave();
+            } else {
+                // Quick-save without prior SaveCreate(3): defer capture+write to end of frame.
+                pending_save_capture_ = true;
+                pending_save_caller_tid_ = tid;
+                pending_save_write_slot_ = slot;
             }
             return;
         }
         case SyscallOp::kSaveData: {
             const int32_t cmd = AsInt(a[0]);
             const int32_t slot = AsInt(a[1]);
-            // cmd == 0: check slot exists; cmd == 1: delete/copy/update metadata
-            if (cmd == 0) {
-                const bool exists = backends_.save != nullptr && backends_.save->SlotExists(slot);
-                t.temp = MakeBool(exists);
-            } else if (cmd == 2 && backends_.save != nullptr) {
-                (void)backends_.save->DeleteSlotSave(slot);
-            } else {
-                const bool exists = backends_.save != nullptr && backends_.save->SlotExists(slot);
-                t.temp = MakeInt(exists ? 1 : 0);
+            auto load_slot = [&](SlotSaveData& out_snap) -> bool {
+                if (backends_.save == nullptr) {
+                    return false;
+                }
+                std::vector<uint8_t> bytes;
+                return backends_.save->ReadSlotSave(slot, bytes) == StatusCode::kOk &&
+                       SaveFormat::ParseSlotSave(bytes, out_snap) == StatusCode::kOk;
+            };
+            switch (cmd) {
+                case 0:  // Refresh slot cache (void)
+                    return;
+                case 1: {  // Exists (Bool: true or Null)
+                    const bool exists =
+                        backends_.save != nullptr && backends_.save->SlotExists(slot);
+                    t.temp = MakeBool(exists);
+                    return;
+                }
+                case 2:  // Delete
+                    if (backends_.save != nullptr) {
+                        (void)backends_.save->DeleteSlotSave(slot);
+                    }
+                    return;
+                case 3:  // Copy slot -> arg2
+                    if (backends_.save != nullptr) {
+                        std::vector<uint8_t> bytes;
+                        if (backends_.save->ReadSlotSave(slot, bytes) == StatusCode::kOk) {
+                            (void)backends_.save->WriteSlotSave(AsInt(a[2]), bytes);
+                        }
+                    }
+                    return;
+                case 4: {  // Title string (raw CP932)
+                    SlotSaveData snap;
+                    if (load_slot(snap)) {
+                        t.temp = AllocDynString(std::move(snap.title_cp932));
+                    }
+                    return;
+                }
+                case 5: {  // Comment string (raw CP932)
+                    SlotSaveData snap;
+                    if (load_slot(snap)) {
+                        t.temp = AllocDynString(std::move(snap.comment_cp932));
+                    }
+                    return;
+                }
+                case 6: {  // Extra string (raw CP932)
+                    SlotSaveData snap;
+                    if (load_slot(snap)) {
+                        t.temp = AllocDynString(std::move(snap.extra_cp932));
+                    }
+                    return;
+                }
+                case 7:
+                case 8:
+                case 9:
+                case 10:
+                case 11:
+                case 12: {  // Year / Month / Day / Hour / Min / Sec (-1 if missing)
+                    SlotSaveData snap;
+                    if (load_slot(snap) && snap.timestamp_unix > 0u) {
+                        const auto tt = static_cast<std::time_t>(snap.timestamp_unix);
+                        std::tm tm_buf{};
+                        if (localtime_r(&tt, &tm_buf) != nullptr) {
+                            int32_t val = -1;
+                            if (cmd == 7)
+                                val = tm_buf.tm_year + 1900;
+                            else if (cmd == 8)
+                                val = tm_buf.tm_mon + 1;
+                            else if (cmd == 9)
+                                val = tm_buf.tm_mday;
+                            else if (cmd == 10)
+                                val = tm_buf.tm_hour;
+                            else if (cmd == 11)
+                                val = tm_buf.tm_min;
+                            else if (cmd == 12)
+                                val = tm_buf.tm_sec;
+                            t.temp = MakeInt(val);
+                            return;
+                        }
+                    }
+                    t.temp = MakeInt(-1);
+                    return;
+                }
+                case 13: {  // Thumbnail into GraphSlot[arg2]
+                    const bool exists =
+                        backends_.save != nullptr && backends_.save->SlotExists(slot);
+                    t.temp = MakeBool(exists);
+                    return;
+                }
+                default:
+                    return;
             }
-            return;
         }
         case SyscallOp::kLoad: {
             const int32_t slot = AsInt(a[0]);
@@ -851,8 +961,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
                     SlotSaveData snap;
                     if (SaveFormat::ParseSlotSave(bytes, snap) == StatusCode::kOk) {
                         (void)RestoreSlotSnapshot(snap);
+                        load_triggered_ = true;
                         t.yielded = true;
-                        t.temp = MakeBool(true);
                         return;
                     }
                 }

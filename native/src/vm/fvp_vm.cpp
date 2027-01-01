@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <ctime>
 
 namespace we::vm {
 namespace {
@@ -101,7 +102,14 @@ StatusCode FvpVm::Reset() {
     timers_.clear();
     timers_suspended_ = false;
     history_.clear();
-    pending_saves_.clear();
+    pending_save_.reset();
+    pending_save_title_cp932_.clear();
+    pending_save_comment_cp932_.clear();
+    pending_save_extra_cp932_.clear();
+    pending_save_capture_ = false;
+    pending_save_caller_tid_ = 0;
+    pending_save_write_slot_.reset();
+    load_triggered_ = false;
     proj_folder_.clear();
     last_error_.clear();
     stats_ = VmStats{};
@@ -391,6 +399,7 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
     }
 
     // 1. Run cooperative threads 0..31 (matching WhiteEternity_FHD.exe 0x43f652).
+    load_triggered_ = false;
     bool any_active = false;
     for (uint32_t tid = 0; tid < kMaxThreads; ++tid) {
         if (!threads_[tid].active) {
@@ -405,6 +414,37 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
             running_ = false;
             return false;
         }
+        if (load_triggered_) {
+            break;
+        }
+    }
+
+    // 1b. Deferred SaveCreate(3, ...) / SaveWrite(slot) snapshot capture (captured right after
+    //     ThreadNext yields at end of the frame, with caller thread's temp = Bool(true) so
+    //     Load() resumes after ThreadNext and runs the scene-rebuild callback at 0x0413fe).
+    if (pending_save_capture_ && !load_triggered_) {
+        const int32_t target_slot = pending_save_write_slot_.value_or(0);
+        SlotSaveData snap = CaptureSlotSnapshot(target_slot);
+        snap.timestamp_unix = static_cast<uint64_t>(std::time(nullptr));
+        snap.title_cp932 = pending_save_title_cp932_;
+        snap.comment_cp932 = pending_save_comment_cp932_;
+        snap.extra_cp932 = pending_save_extra_cp932_;
+        if (pending_save_caller_tid_ < snap.threads.size()) {
+            snap.threads[pending_save_caller_tid_].temp = MakeBool(true);
+        }
+        if (pending_save_write_slot_.has_value()) {
+            if (backends_.save != nullptr) {
+                std::vector<uint8_t> bytes;
+                if (SaveFormat::SerializeSlotSave(snap, bytes) == StatusCode::kOk) {
+                    (void)backends_.save->WriteSlotSave(target_slot, bytes);
+                }
+                (void)FlushGlobalSave();
+            }
+        } else {
+            pending_save_ = std::move(snap);
+        }
+        pending_save_capture_ = false;
+        pending_save_write_slot_.reset();
     }
 
     // 2. Advance millisecond timers (unless suspended).
@@ -455,7 +495,7 @@ bool FvpVm::RunThread(uint32_t tid, int32_t dt_ms, uint32_t max_insns) {
 
     t.yielded = false;
     uint32_t count = 0;
-    while (t.active && !t.yielded && !exit_requested_ && count < max_insns) {
+    while (t.active && !t.yielded && !exit_requested_ && !load_triggered_ && count < max_insns) {
         if (!StepInstruction(tid, t)) {
             return false;
         }

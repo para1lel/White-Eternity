@@ -531,6 +531,42 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     // Hit test covers [0..1920] x [0..1080]
     EXPECT_TRUE(scene.PrimHit(300, false, 10, 10));
     EXPECT_TRUE(scene.PrimHit(300, false, 1910, 1070));
+
+    // PartsAssign(parts_slot, graph_slot) binds target_graph_slot WITHOUT modifying prims_[7]!
+    scene.PrimSetNull(0);
+    scene.PrimGroupIn(7, 0);
+    scene.PrimSetTile(70, 10, 50, 50, 100, 100);
+    scene.PrimGroupIn(70, 7);  // prim 7 becomes a character group
+    ASSERT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
+
+    const fs::path bs_path = RepoRoot() / "build_assets" / "graphics" / "graphics_bs.pak";
+    if (auto bs_pak = MountPakFile(bs_path)) {
+        LayeredVfs bs_vfs;
+        bs_vfs.AddArchive(2, bs_pak);
+        scene.SetVfs(&bs_vfs);
+        const std::string expr_key(
+            "graph_bs/CHR_"
+            "\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8_\x95\x5c\x8f\xee");
+        scene.PartsLoad(7, expr_key);
+        scene.PartsAssign(7, 1500);
+        // prim 7 MUST remain untouched kGroup, while GraphSlot[1500] receives frame 0!
+        EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
+        ASSERT_NE(scene.GetGraphSlot(1500), nullptr);
+        ASSERT_NE(scene.GetGraphSlot(1500)->image, nullptr);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->image->frame_index, 0U);
+
+        scene.PartsSelect(7, 2);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->image->frame_index, 2U);
+        scene.PartsRgb(7, 120, 90, 80);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->r, 120);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->g, 90);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->b, 80);
+        scene.SetVfs(nullptr);
+    } else {
+        scene.PartsAssign(7, 1500);
+        EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
+        EXPECT_EQ(scene.GetPartsSlot(7)->target_graph_slot, 1500);
+    }
 }
 
 }  // namespace

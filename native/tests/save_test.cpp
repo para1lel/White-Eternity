@@ -114,7 +114,8 @@ TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
     ASSERT_EQ(decoded.threads.size(), 1u);
     EXPECT_EQ(decoded.threads[0].pc, 0x403c5u);
 
-    // End-to-end FvpVm array (GA[]) SaveCreate -> SaveWrite -> Load round-trip via FileSaveBackend.
+    // End-to-end FvpVm array (GA[]) SaveCreate(3, Null) + ThreadNext -> SaveWrite -> Load
+    // round-trip via FileSaveBackend.
     HcbProgram prog;
     prog.volatile_global_count = 8;
     prog.non_volatile_global_count = 4;
@@ -123,15 +124,22 @@ TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
         HcbSyscallDef{.id = 0, .arg_count = 2, .name = "SaveCreate"},
         HcbSyscallDef{.id = 1, .arg_count = 1, .name = "SaveWrite"},
         HcbSyscallDef{.id = 2, .arg_count = 1, .name = "Load"},
+        HcbSyscallDef{.id = 3, .arg_count = 0, .name = "ThreadNext"},
     };
     prog.bytecode = {
-        // Save path (PC = 0): G[0][3] = 123; SaveCreate(0, 2); SaveWrite(2); G[1] = G[0][3]; ret
+        // Save path (PC = 0):
+        //   G[0][3] = 123; SaveCreate(3, Null); ThreadNext();
+        //   G[2] = temp (Null live, Bool(true) on Load);
+        //   SaveWrite(2); G[1] = G[0][3]; ret
         0x0c, 3,           // pushi8 3 (key)
         0x0c, 123,         // pushi8 123 (val)
         0x17, 0x00, 0x00,  // popga 0
-        0x0c, 0,           // pushi8 0
-        0x0c, 2,           // pushi8 2 (slot)
-        0x03, 0x00, 0x00,  // syscall 0: SaveCreate(0, 2)
+        0x0c, 3,           // pushi8 3 (cmd = capture)
+        0x08,              // push0 (Null = stage in pending_save_)
+        0x03, 0x00, 0x00,  // syscall 0: SaveCreate(3, Null)
+        0x03, 0x03, 0x00,  // syscall 3: ThreadNext()
+        0x14,              // pushtemp
+        0x15, 0x02, 0x00,  // popg 2
         0x0c, 2,           // pushi8 2 (slot)
         0x03, 0x01, 0x00,  // syscall 1: SaveWrite(2)
         0x0c, 3,           // pushi8 3 (key)
@@ -153,17 +161,20 @@ TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
     vm_backends.save = &backend;
     FvpVm vm_src(&prog, vm_backends);
     ASSERT_EQ(vm_src.Reset(), StatusCode::kOk);
-    ASSERT_TRUE(vm_src.StepFrame(16));
+    ASSERT_TRUE(vm_src.StepFrame(16));  // Frame 1: G[0][3]=123, SaveCreate(3,Null), ThreadNext
+    ASSERT_TRUE(vm_src.StepFrame(16));  // Frame 2: G[2]=Null (live), SaveWrite(2), G[1]=123, ret
+    EXPECT_FALSE(FvpVm::IsTruthy(vm_src.GetGlobal(2)));
     EXPECT_EQ(FvpVm::AsInt(vm_src.GetGlobal(1)), 123);
     EXPECT_TRUE(backend.SlotExists(2));
 
-    // Load slot 2 into a completely fresh VM instance and verify G[0][3] == 123 survived on disk.
+    // Load slot 2 into a completely fresh VM instance and verify G[0][3] == 123 & temp == true.
     HcbProgram prog_load = prog;
     prog_load.entry_point = load_pc;
     FvpVm vm_dst(&prog_load, vm_backends);
     ASSERT_EQ(vm_dst.Reset(), StatusCode::kOk);
-    ASSERT_TRUE(vm_dst.StepFrame(16));  // Executes Load(2) and yields with restored PC/arrays
-    ASSERT_TRUE(vm_dst.StepFrame(16));  // Executes restored continuation: reads G[0][3] into G[1]
+    ASSERT_TRUE(vm_dst.StepFrame(16));  // Executes Load(2) and stops current frame
+    ASSERT_TRUE(vm_dst.StepFrame(16));  // Resumes right after ThreadNext with temp == Bool(true)
+    EXPECT_TRUE(FvpVm::IsTruthy(vm_dst.GetGlobal(2)));
     EXPECT_EQ(FvpVm::AsInt(vm_dst.GetGlobal(1)), 123);
     EXPECT_EQ(backend.DeleteSlotSave(2), StatusCode::kOk);
 

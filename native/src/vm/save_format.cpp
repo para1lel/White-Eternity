@@ -227,6 +227,9 @@ StatusCode SaveFormat::SerializeSlotSave(const SlotSaveData& data, std::vector<u
     AppendU64(out, data.timestamp_unix);
     AppendString(out, data.caption_utf8);
     AppendString(out, data.location_utf8);
+    AppendString(out, data.title_cp932);
+    AppendString(out, data.comment_cp932);
+    AppendString(out, data.extra_cp932);
 
     AppendU32(out, data.thumbnail.width);
     AppendU32(out, data.thumbnail.height);
@@ -292,7 +295,9 @@ StatusCode SaveFormat::ParseSlotSave(std::span<const uint8_t> bytes, SlotSaveDat
     pos += 4;
     s.timestamp_unix = ReadU64(bytes, pos);
     pos += 8;
-    if (!ReadString(bytes, pos, s.caption_utf8) || !ReadString(bytes, pos, s.location_utf8)) {
+    if (!ReadString(bytes, pos, s.caption_utf8) || !ReadString(bytes, pos, s.location_utf8) ||
+        !ReadString(bytes, pos, s.title_cp932) || !ReadString(bytes, pos, s.comment_cp932) ||
+        !ReadString(bytes, pos, s.extra_cp932)) {
         return StatusCode::kCorruptFormat;
     }
 

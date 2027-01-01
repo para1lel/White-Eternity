@@ -88,6 +88,7 @@ struct GraphSlot {
 
 struct PartsSlot {
     std::string canonical_key;
+    int32_t target_graph_slot = -1;  // GraphSlot synced by PartsAssign(parts_slot, graph_slot)
     int32_t current_frame = 0;
     int32_t prev_frame = 0;
     int32_t r = 100;
@@ -225,7 +226,7 @@ class SceneState final : public IRenderBackend {
     void GraphRgb(int32_t slot, int32_t r, int32_t g, int32_t b) override;
 
     void PartsLoad(int32_t slot, std::string_view raw_cp932_path) override;
-    void PartsAssign(int32_t prim_id, int32_t parts_slot) override;
+    void PartsAssign(int32_t parts_slot, int32_t graph_slot) override;
     void PartsSelect(int32_t parts_slot, int32_t frame_idx) override;
     void PartsRgb(int32_t parts_slot, int32_t r, int32_t g, int32_t b) override;
     void PartsMotion(int32_t parts_slot, int32_t frame_idx, int32_t fade_ms) override;
@@ -377,6 +378,7 @@ class SceneState final : public IRenderBackend {
     [[nodiscard]] static float ApplyEase(float t, int32_t ease) noexcept;
     static bool StepChannel(MotionChannel& ch, int32_t dt_ms, float& out_a, float& out_b);
     void InitSnowParticles(SnowLayerState& layer);
+    void SyncPartsToGraphSlot(const PartsSlot& ps);
 };
 
 }  // namespace we

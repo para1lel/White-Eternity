@@ -354,9 +354,26 @@ void SceneState::GraphRgb(int32_t slot, int32_t r, int32_t g, int32_t b) {
     dirty_ = true;
 }
 
+void SceneState::SyncPartsToGraphSlot(const PartsSlot& ps) {
+    if (ps.target_graph_slot < 0) {
+        return;
+    }
+    auto& gs = graphs_[ps.target_graph_slot];
+    gs.canonical_key = ps.canonical_key;
+    gs.r = ps.r;
+    gs.g = ps.g;
+    gs.b = ps.b;
+    gs.image = ps.current_image;
+}
+
 void SceneState::PartsLoad(int32_t slot, std::string_view raw_cp932_path) {
     if (raw_cp932_path.empty()) {
-        parts_.erase(slot);
+        if (auto it = parts_.find(slot); it != parts_.end()) {
+            if (it->second.target_graph_slot >= 0) {
+                graphs_.erase(it->second.target_graph_slot);
+            }
+            parts_.erase(it);
+        }
         dirty_ = true;
         return;
     }
@@ -372,17 +389,16 @@ void SceneState::PartsLoad(int32_t slot, std::string_view raw_cp932_path) {
     ps.prev_image.reset();
     ps.current_image =
         (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
-void SceneState::PartsAssign(int32_t prim_id, int32_t parts_slot) {
-    if (!ValidPrim(prim_id)) {
-        return;
-    }
-    auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.kind = PrimKind::kParts;
-    p.slot_id = parts_slot;
-    p.visible = true;
+void SceneState::PartsAssign(int32_t parts_slot, int32_t graph_slot) {
+    // Verified WhiteEternity_FHD.exe 0x43b320: binds parts_slot (0..63) -> target graph_slot
+    // (0..4095) without touching prims_[parts_slot]!
+    auto& ps = parts_[parts_slot];
+    ps.target_graph_slot = graph_slot;
+    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -399,6 +415,7 @@ void SceneState::PartsSelect(int32_t parts_slot, int32_t frame_idx) {
         ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
                                                     static_cast<uint16_t>(ps.current_frame));
     }
+    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -407,6 +424,7 @@ void SceneState::PartsRgb(int32_t parts_slot, int32_t r, int32_t g, int32_t b) {
     ps.r = std::clamp(r, 0, 200);
     ps.g = std::clamp(g, 0, 200);
     ps.b = std::clamp(b, 0, 200);
+    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -432,6 +450,7 @@ void SceneState::PartsMotion(int32_t parts_slot, int32_t frame_idx, int32_t fade
         ps.motion_active = false;
         ps.prev_image.reset();
     }
+    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 

@@ -544,7 +544,8 @@ void GlesRenderer::DrawSceneCommands(SceneState& scene, uint32_t external_video_
             continue;
         }
         if (cmd.kind == PrimKind::kSprite && cmd.image) {
-            const uint32_t tex = GetOrUploadImage(cmd.asset_key + "#0", *cmd.image);
+            const uint32_t tex = GetOrUploadImage(
+                cmd.asset_key + "#" + std::to_string(cmd.image->frame_index), *cmd.image);
             const float iw = static_cast<float>(cmd.image->width);
             const float ih = static_cast<float>(cmd.image->height);
             const float u0 = cmd.u / iw;

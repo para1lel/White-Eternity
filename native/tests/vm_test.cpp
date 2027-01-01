@@ -622,5 +622,259 @@ TEST(FvpVmTest, IntZeroIsTruthyInJzAndControlPulseNegatesSingleFrameDt) {
     EXPECT_EQ(render.last_anim_dt, 16);
 }
 
+TEST(FvpVmTest, SaveCreateThreadNextWriteDataAndLoadResumesWithTempTrue) {
+    // Minimal in-memory ISaveBackend for deterministic host verification.
+    class MemSaveBackend final : public ISaveBackend {
+       public:
+        StatusCode ReadGlobalSave(std::vector<uint8_t>& out) const override {
+            if (global.empty()) return StatusCode::kNotFound;
+            out = global;
+            return StatusCode::kOk;
+        }
+        StatusCode WriteGlobalSave(std::span<const uint8_t> bytes) override {
+            global.assign(bytes.begin(), bytes.end());
+            return StatusCode::kOk;
+        }
+        StatusCode ReadSlotSave(int32_t slot, std::vector<uint8_t>& out) const override {
+            const auto it = slots.find(slot);
+            if (it == slots.end()) return StatusCode::kNotFound;
+            out = it->second;
+            return StatusCode::kOk;
+        }
+        StatusCode WriteSlotSave(int32_t slot, std::span<const uint8_t> bytes) override {
+            slots[slot].assign(bytes.begin(), bytes.end());
+            return StatusCode::kOk;
+        }
+        bool SlotExists(int32_t slot) const override { return slots.contains(slot); }
+        StatusCode DeleteSlotSave(int32_t slot) override {
+            slots.erase(slot);
+            return StatusCode::kOk;
+        }
+
+        std::vector<uint8_t> global;
+        std::unordered_map<int32_t, std::vector<uint8_t>> slots;
+    };
+
+    // Syscalls: 0=SaveCreate(2), 1=SaveWrite(1), 2=SaveData(3), 3=Load(1), 4=ThreadNext(0)
+    // Flow matches WhiteEternity.hcb 0x041310..0x04135a:
+    //   Frame 1:
+    //     G[0] = SaveData(1, 1, Null)   -> Null (slot 1 missing)
+    //     G[1] = SaveData(7, 1, Null)   -> -1 (year missing)
+    //     G[10] = 77                    (in-game Day 1 state)
+    //     SaveCreate(0, "Day1Title")
+    //     SaveCreate(2, "Day1Extra")
+    //     SaveCreate(3, Null)
+    //     ThreadNext()                  -> yields; snapshot captured here with temp = Bool(true)
+    //   Frame 2 (live):
+    //     L[0] = temp                   -> Null on live run; Bool(true) when restored via Load(1)!
+    //     if (L[0] == true) { G[11] = G[10]; ret; }
+    //     G[10] = 999                   (simulates entering Save UI, mutating state)
+    //     SaveWrite(1)                  (writes staged Day 1 snapshot, NOT Save UI!)
+    //     G[2] = SaveData(1, 1, Null)   -> Bool(true)
+    //     G[3] = SaveData(4, 1, Null)   -> "Day1Title"
+    //     G[4] = SaveData(6, 1, Null)   -> "Day1Extra"
+    //     G[5] = SaveData(7, 1, Null)   -> year (>= 2024)
+    //     G[6] = SaveData(8, 1, Null)   -> month (1..12)
+    //     G[7] = SaveData(9, 1, Null)   -> day (1..31)
+    //     G[8] = SaveData(10, 1, Null)  -> hour (0..23)
+    //     G[9] = SaveData(11, 1, Null)  -> min (0..59)
+    //     G[12] = SaveData(12, 1, Null) -> sec (0..59)
+    //     Load(1)                       -> restores Day 1 snapshot (G[10]=77, PC right after
+    //                                      ThreadNext, temp=Bool(true)) and stops Frame 2!
+    //   Frame 3 (restored):
+    //     L[0] = temp (Bool(true)) -> G[11] = G[10] (77); ret!
+    std::vector<uint8_t> code;
+    auto push_str = [&](std::string_view s) {
+        code.push_back(0x0e);
+        code.push_back(static_cast<uint8_t>(s.size() + 1u));
+        for (char c : s) code.push_back(static_cast<uint8_t>(c));
+        code.push_back(0);
+    };
+    auto emit_save_data = [&](uint8_t cmd, uint8_t slot, uint16_t dst_g) {
+        code.push_back(0x0c);
+        code.push_back(cmd);
+        code.push_back(0x0c);
+        code.push_back(slot);
+        code.push_back(0x08);  // push0
+        code.push_back(0x03);
+        code.push_back(2);
+        code.push_back(0);
+        code.push_back(0x14);  // pushtemp
+        code.push_back(0x15);  // popg dst_g
+        code.push_back(static_cast<uint8_t>(dst_g & 0xFFu));
+        code.push_back(static_cast<uint8_t>((dst_g >> 8u) & 0xFFu));
+    };
+
+    code.push_back(0x01);  // initstack 0, 1
+    code.push_back(0);
+    code.push_back(1);
+    emit_save_data(1, 1, 0);  // G[0] = exists(1) -> Null
+    emit_save_data(7, 1, 1);  // G[1] = year(1) -> -1
+    // G[10] = 77
+    code.push_back(0x0c);
+    code.push_back(77);
+    code.push_back(0x15);
+    code.push_back(10);
+    code.push_back(0);
+    // SaveCreate(0, "Day1Title")
+    code.push_back(0x0c);
+    code.push_back(0);
+    push_str("Day1Title");
+    code.push_back(0x03);
+    code.push_back(0);
+    code.push_back(0);
+    // SaveCreate(2, "Day1Extra")
+    code.push_back(0x0c);
+    code.push_back(2);
+    push_str("Day1Extra");
+    code.push_back(0x03);
+    code.push_back(0);
+    code.push_back(0);
+    // SaveCreate(3, Null) + ThreadNext()
+    code.push_back(0x0c);
+    code.push_back(3);
+    code.push_back(0x08);
+    code.push_back(0x03);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0x03);
+    code.push_back(4);
+    code.push_back(0);
+    // After ThreadNext: L[0] = temp; if (L[0] == true) goto loaded_branch
+    code.push_back(0x14);  // pushtemp
+    code.push_back(0x16);  // popl 0
+    code.push_back(0);
+    code.push_back(0x10);  // pushl 0
+    code.push_back(0);
+    code.push_back(0x09);  // push1
+    code.push_back(0x22);  // eq
+    code.push_back(0x07);  // jz live_branch
+    const size_t jz_live_patch = code.size();
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0);
+    // Loaded branch: G[11] = G[10]; ret
+    code.push_back(0x0f);
+    code.push_back(10);
+    code.push_back(0);
+    code.push_back(0x15);
+    code.push_back(11);
+    code.push_back(0);
+    code.push_back(0x04);
+    // Live branch:
+    const auto live_pc = static_cast<uint32_t>(4u + code.size());
+    code[jz_live_patch] = static_cast<uint8_t>(live_pc & 0xFFu);
+    code[jz_live_patch + 1] = static_cast<uint8_t>((live_pc >> 8u) & 0xFFu);
+    code[jz_live_patch + 2] = static_cast<uint8_t>((live_pc >> 16u) & 0xFFu);
+    code[jz_live_patch + 3] = static_cast<uint8_t>((live_pc >> 24u) & 0xFFu);
+    // Mutate G[10] = 120 (Save UI state); SaveWrite(1); query SaveData(1/4/6/7..12); Load(1)
+    code.push_back(0x0c);
+    code.push_back(120);
+    code.push_back(0x15);
+    code.push_back(10);
+    code.push_back(0);
+    code.push_back(0x0c);
+    code.push_back(1);
+    code.push_back(0x03);
+    code.push_back(1);
+    code.push_back(0);
+    emit_save_data(1, 1, 2);
+    emit_save_data(4, 1, 3);
+    emit_save_data(6, 1, 4);
+    emit_save_data(7, 1, 5);
+    emit_save_data(8, 1, 6);
+    emit_save_data(9, 1, 7);
+    emit_save_data(10, 1, 8);
+    emit_save_data(11, 1, 9);
+    emit_save_data(12, 1, 12);
+    // Load(1)
+    code.push_back(0x0c);
+    code.push_back(1);
+    code.push_back(0x03);
+    code.push_back(3);
+    code.push_back(0);
+    code.push_back(0x04);
+
+    const auto bin = BuildSyntheticHcb(
+        code, 4,
+        {{2, "SaveCreate"}, {1, "SaveWrite"}, {3, "SaveData"}, {1, "Load"}, {0, "ThreadNext"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MemSaveBackend mem_save;
+    FvpVm vm(&prog, VmBackends{.save = &mem_save});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    // Frame 1: checks missing slot 1, sets G[10]=77, stages SaveCreate(0/2/3)+ThreadNext.
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_FALSE(FvpVm::IsTruthy(vm.GetGlobal(0)));  // Missing slot -> Null (falsy!)
+    EXPECT_EQ(vm.GetGlobalInt(1), -1);               // Missing slot year -> -1
+    EXPECT_FALSE(mem_save.SlotExists(1));
+
+    // Frame 2: live branch writes slot 1, queries SaveData(1/4/6/7..12), then calls Load(1).
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_TRUE(mem_save.SlotExists(1));
+    // Note: Load(1) restored volatile globals back to Day 1 snapshot (G[10]==77), so also verify
+    // SaveData directly from disk via a second fresh VM or by inspecting before Load.
+    EXPECT_EQ(vm.GetGlobalInt(10), 77);  // Restored from Day 1 snapshot, NOT 120!
+
+    // Frame 3: resumed right after ThreadNext with temp == Bool(true) -> G[11] = G[10] (77)!
+    (void)vm.StepFrame(16);
+    EXPECT_EQ(vm.GetGlobalInt(11), 77);
+
+    // Verify persisted slot 1 metadata via SaveData(1/4/6/7..12) on a fresh VM.
+    std::vector<uint8_t> query_code;
+    auto push_q = [&](uint8_t cmd, uint16_t dst_g) {
+        query_code.push_back(0x0c);
+        query_code.push_back(cmd);
+        query_code.push_back(0x0c);
+        query_code.push_back(1);
+        query_code.push_back(0x08);
+        query_code.push_back(0x03);
+        query_code.push_back(0);
+        query_code.push_back(0);
+        query_code.push_back(0x14);
+        query_code.push_back(0x15);
+        query_code.push_back(static_cast<uint8_t>(dst_g & 0xFFu));
+        query_code.push_back(static_cast<uint8_t>((dst_g >> 8u) & 0xFFu));
+    };
+    query_code.push_back(0x01);
+    query_code.push_back(0);
+    query_code.push_back(0);
+    push_q(1, 0);
+    push_q(4, 1);
+    push_q(6, 2);
+    push_q(7, 3);
+    push_q(8, 4);
+    push_q(9, 5);
+    push_q(10, 6);
+    push_q(11, 7);
+    push_q(12, 8);
+    query_code.push_back(0x04);
+
+    const auto qbin = BuildSyntheticHcb(query_code, 4, {{3, "SaveData"}});
+    HcbProgram qprog;
+    ASSERT_EQ(HcbLoader::Parse(qbin, qprog), StatusCode::kOk);
+    FvpVm qvm(&qprog, VmBackends{.save = &mem_save});
+    ASSERT_EQ(qvm.Reset(), StatusCode::kOk);
+    (void)qvm.StepFrame(16);
+
+    EXPECT_TRUE(FvpVm::IsTruthy(qvm.GetGlobal(0)));
+    EXPECT_EQ(qvm.ResolveRawString(qvm.GetGlobal(1)), "Day1Title");
+    EXPECT_EQ(qvm.ResolveRawString(qvm.GetGlobal(2)), "Day1Extra");
+    EXPECT_GE(qvm.GetGlobalInt(3), 2024);
+    EXPECT_GE(qvm.GetGlobalInt(4), 1);
+    EXPECT_LE(qvm.GetGlobalInt(4), 12);
+    EXPECT_GE(qvm.GetGlobalInt(5), 1);
+    EXPECT_LE(qvm.GetGlobalInt(5), 31);
+    EXPECT_GE(qvm.GetGlobalInt(6), 0);
+    EXPECT_LE(qvm.GetGlobalInt(6), 23);
+    EXPECT_GE(qvm.GetGlobalInt(7), 0);
+    EXPECT_LE(qvm.GetGlobalInt(7), 59);
+    EXPECT_GE(qvm.GetGlobalInt(8), 0);
+    EXPECT_LE(qvm.GetGlobalInt(8), 59);
+}
+
 }  // namespace
 }  // namespace we::vm
