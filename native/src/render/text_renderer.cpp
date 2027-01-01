@@ -431,17 +431,22 @@ std::string_view TextRenderer::TextFontName(int32_t /*font_idx*/) const noexcept
     return "LXGW WenKai";
 }
 
-void TextRenderer::TextFormat(int32_t slot, int32_t align, int32_t margin_l, int32_t margin_r,
-                              int32_t margin_t, int32_t margin_b, int32_t /*p6*/) {
+void TextRenderer::TextFormat(int32_t slot, int32_t p1, int32_t /*p2*/, int32_t /*p3*/, int32_t p4,
+                              int32_t /*p5*/, int32_t /*p6*/) {
     if (!ValidSlot(slot)) {
         return;
     }
     auto& buf = buffers_[static_cast<size_t>(slot)];
-    buf.align = align;
-    buf.margin_left = std::max(0, margin_l);
-    buf.margin_right = std::max(0, margin_r);
-    buf.margin_top = std::max(0, margin_t);
-    buf.margin_bottom = std::max(0, margin_b);
+    // Verified WhiteEternity.hcb 0x057470 / AstralAirFinale.hcb 0x06decc:
+    // TextFormat(slot, char_pad, line_pad, cell_w, line_pitch, ..., ...) — p3/p4 are cell width
+    // and vertical line pitch (e.g. 56 px for 42 px dialogue font = 14 px gap), NOT top/right
+    // margins!
+    buf.align = p1;
+    buf.margin_left = 0;
+    buf.margin_right = 0;
+    buf.margin_top = 0;
+    buf.margin_bottom = 0;
+    buf.format_line_pitch = (p4 > 0) ? p4 : 0;
     buf.surface_dirty = true;
 }
 
@@ -691,10 +696,17 @@ void TextRenderer::RebuildLayout(TextBuffer& buf) {
         tokens, [](const RichTextToken& tok) { return tok.kind == RichTextToken::Kind::kRuby; });
     const int32_t max_x = (buf.width > 0) ? (buf.width - buf.margin_right) : 1800;
     const int32_t ruby_band = (has_ruby && buf.ruby_px > 0) ? (buf.ruby_px + 2) : 0;
-    const int32_t line_advance = buf.main_px + std::max(ruby_band, buf.line_space_px);
+    // Reserve a consistent ruby top band on dialogue slots (ruby_px > 0 && format_line_pitch > 0)
+    // so dialogue line 1 sits at a uniform gap below speaker name (prim 552 y=852..889 vs prim 551
+    // y=880: top_band = 22 -> visual gap 14 px == internal 56-42 = 14 px line gap!), while leaving
+    // non-ruby compact boxes (e.g. OPTION 390x80 preview where format_line_pitch == 0) untouched.
+    const int32_t top_band =
+        (buf.ruby_px > 0 && (has_ruby || buf.format_line_pitch > 0)) ? (buf.ruby_px + 3) : 0;
+    const int32_t line_advance =
+        std::max(buf.format_line_pitch, buf.main_px + std::max(ruby_band, buf.line_space_px));
 
     int32_t pen_x = buf.margin_left;
-    int32_t baseline_y = buf.margin_top + ruby_band + buf.main_px;
+    int32_t baseline_y = buf.margin_top + top_band + buf.main_px;
     uint32_t reveal_idx = 0;
 
     auto measure_advance = [&](uint32_t cp, int32_t px, bool& is_gaiji) -> int32_t {

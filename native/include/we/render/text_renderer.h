@@ -131,6 +131,7 @@ struct TextBuffer {
     int32_t shadow_dist_px = 2;
     int32_t char_space_px = 0;
     int32_t line_space_px = 6;
+    int32_t format_line_pitch = 0;  // FVP TextFormat p4 (line pitch in px, e.g. 56 for dialogue)
     bool outline_enabled = true;
     bool shadow_enabled = true;
 
@@ -172,8 +173,8 @@ class TextRenderer {
     [[nodiscard]] int32_t TextFontGet() const noexcept { return active_font_idx_; }
     [[nodiscard]] std::string_view TextFontName(int32_t font_idx) const noexcept;
     void TextFontSet(int32_t /*font_idx*/) noexcept { active_font_idx_ = 0; }
-    void TextFormat(int32_t slot, int32_t align, int32_t margin_l, int32_t margin_r,
-                    int32_t margin_t, int32_t margin_b, int32_t p6);
+    void TextFormat(int32_t slot, int32_t p1, int32_t p2, int32_t p3, int32_t p4, int32_t p5,
+                    int32_t p6);
     void TextFunction(int32_t slot, int32_t mode, int32_t outline_en, int32_t shadow_en);
     void TextOutSize(int32_t slot, int32_t main_px, int32_t ruby_px);
     void TextPause(int32_t slot, bool pause);

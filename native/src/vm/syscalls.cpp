@@ -641,12 +641,16 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
 
         // ---- Video (Movie / meffect) ----
         case SyscallOp::kMovie: {
+            // Verified in WhiteEternity.hcb 0x064c08 & AstralAirFinale.hcb:
+            // script compares `Movie(...) == Null` for failure -> MUST return Bool(ok)!
             const bool ok = vid != nullptr && vid->MovieOpen(ResolveRawString(a[0]), AsInt(a[1]));
-            t.temp = MakeInt(ok ? 1 : 0);
+            t.temp = MakeBool(ok);
             return;
         }
         case SyscallOp::kMovieState:
-            t.temp = MakeInt(vid != nullptr ? vid->MovieState(AsInt(a[0])) : 1);
+            // Verified in WhiteEternity.hcb 0x064c89 (`MovieState(0) != Bool(true)`) &
+            // 0x064d14 (`MovieState(1) != Bool(true)`): MUST return Bool, NOT Int!
+            t.temp = MakeBool(vid == nullptr || vid->MovieState(AsInt(a[0])) != 0);
             return;
         case SyscallOp::kMovieStop:
             if (vid != nullptr) vid->MovieStop();
@@ -829,12 +833,26 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kWindowMode:
             t.temp = MakeInt(ren != nullptr ? ren->WindowMode(AsInt(a[0])) : 1);
             return;
-        case SyscallOp::kExitMode:
-            exit_mode_ = AsInt(a[0]);
-            if (exit_mode_ == 4) {
-                exit_requested_ = true;
+        case SyscallOp::kExitMode: {
+            // Verified against WhiteEternity_FHD.exe 0x43a1a0 + WhiteEternity.hcb
+            // (0x0409ec, 0x089a90, 0x08a032, 0x08e5a0, 0x08e614) & AstralAirFinale.hcb:
+            //   0: query & clear pending close request -> Bool(true)/Null
+            //   1: allow direct close; 2: route close to ExitMode(0)
+            //   3: enter exit-modal (pause other threads while exit confirm/byebye runs on tid)
+            //   4: leave exit-modal (resume other threads — called on Cancel/No, NEVER quits!)
+            const int32_t cmd = AsInt(a[0]);
+            exit_mode_ = cmd;
+            if (cmd == 0) {
+                const bool was_requested = close_requested_;
+                close_requested_ = false;
+                t.temp = MakeBool(was_requested);
+            } else if (cmd == 3) {
+                exit_modal_tid_ = static_cast<int32_t>(tid);
+            } else if (cmd == 4) {
+                exit_modal_tid_ = -1;
             }
             return;
+        }
         case SyscallOp::kExitDialog:
             return;
         case SyscallOp::kTitleMenu:
@@ -1049,10 +1067,22 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
                     t.temp = MakeInt(-1);
                     return;
                 }
-                case 13: {  // Thumbnail into GraphSlot[arg2]
-                    const bool exists =
-                        backends_.save != nullptr && backends_.save->SlotExists(slot);
-                    t.temp = MakeBool(exists);
+                case 13: {  // Load saved thumbnail RGBA into GraphSlot[arg2]
+                    SlotSaveData snap;
+                    const int32_t graph_slot = AsInt(a[2]);
+                    if (load_slot(snap) && snap.thumbnail.width > 0u &&
+                        snap.thumbnail.height > 0u &&
+                        snap.thumbnail.rgba.size() == static_cast<size_t>(snap.thumbnail.width) *
+                                                          snap.thumbnail.height * 4u) {
+                        if (ren != nullptr) {
+                            ren->GraphLoadRgba(
+                                graph_slot, static_cast<int32_t>(snap.thumbnail.width),
+                                static_cast<int32_t>(snap.thumbnail.height), snap.thumbnail.rgba);
+                        }
+                        t.temp = MakeBool(true);
+                    } else {
+                        t.temp = MakeBool(false);
+                    }
                     return;
                 }
                 default:
@@ -1096,6 +1126,22 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             if (target >= 0 && std::cmp_less(target, kMaxThreads)) {
                 threads_[target].active = false;
                 threads_[target].yielded = true;
+                if (exit_modal_tid_ == target) {
+                    exit_modal_tid_ = -1;
+                }
+                // Verified in BOTH WhiteEternity.hcb (0x0415cf) and AstralAirFinale.hcb (0x05a861):
+                // ThreadExit(0) is the sole exit syscall at the end of ExitFunc (after
+                // menu_byebye). Terminating main thread 0 exits the entire FVP engine even if
+                // helper threads run.
+                if (target == 0) {
+                    (void)FlushGlobalSave();
+                    for (auto& th : threads_) {
+                        th.active = false;
+                        th.yielded = true;
+                    }
+                    exit_requested_ = true;
+                    running_ = false;
+                }
             }
             return;
         }

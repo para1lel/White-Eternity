@@ -58,6 +58,7 @@ class Engine {
     [[nodiscard]] StatusCode InitializeFromBuffers(EngineBootBuffers buffers);
 
     void Shutdown() noexcept;
+    void ResetGame() noexcept;
 
     void MountArchive(uint8_t priority, std::shared_ptr<WepkArchive> archive);
     void SetSavesDir(std::string saves_dir);

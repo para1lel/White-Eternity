@@ -242,6 +242,8 @@ class SceneState final : public IRenderBackend {
     void ColorSet(int32_t color_id, ColorRgba color) override;
 
     void GraphLoad(int32_t slot, std::string_view raw_cp932_path) override;
+    void GraphLoadRgba(int32_t slot, int32_t width, int32_t height,
+                       std::span<const uint8_t> rgba) override;
     void GraphRgb(int32_t slot, int32_t r, int32_t g, int32_t b) override;
 
     void PartsLoad(int32_t slot, std::string_view raw_cp932_path) override;
@@ -379,6 +381,7 @@ class SceneState final : public IRenderBackend {
     bool dirty_ = true;
     bool video_active_ = false;
     bool defer_decode_ = false;
+    uint64_t thumb_gen_ = 0;
     int32_t cursor_id_ = 0;
     bool cursor_visible_ = true;
 

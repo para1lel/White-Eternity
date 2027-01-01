@@ -75,6 +75,12 @@ void Engine::Shutdown() noexcept {
     dirty_ = false;
 }
 
+void Engine::ResetGame() noexcept {
+    Shutdown();
+    vm_.reset();
+    scene_.ClearRedrawFlag();
+}
+
 void Engine::MountArchive(uint8_t priority, std::shared_ptr<WepkArchive> archive) {
     vfs_.AddArchive(priority, std::move(archive));
 }
@@ -149,7 +155,8 @@ RenderMode Engine::Tick(double dt_ms) noexcept {
         }
 
         const bool video_frame = video_.ConsumeFrameAvailable();
-        scene_.SetVideoFrameActive(video_.IsPlaying());
+        const bool video_active = video_.IsPlaying() && video_.MovieState(1) == 0;
+        scene_.SetVideoFrameActive(video_active);
 
         const bool active = dirty_ || video_frame || scene_.NeedsRedraw() ||
                             input_.HasPendingInput() || vm_->NeedsImmediateTick();
@@ -165,7 +172,7 @@ RenderMode Engine::Tick(double dt_ms) noexcept {
 }
 
 bool Engine::HasExitRequested() const noexcept {
-    return vm_ != nullptr && vm_->HasExitRequested();
+    return vm_ != nullptr && (vm_->HasExitRequested() || !vm_->IsRunning());
 }
 
 bool Engine::NeedsImmediateTick() const noexcept {

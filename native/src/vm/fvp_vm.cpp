@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <utility>
 
 namespace we::vm {
 namespace {
@@ -118,10 +119,12 @@ StatusCode FvpVm::Reset() {
     last_error_.clear();
     stats_ = VmStats{};
     exit_requested_ = false;
+    close_requested_ = false;
     in_title_menu_ = false;
     ctrl_masked_ = false;
     control_pulse_pending_ = false;
     exit_mode_ = 0;
+    exit_modal_tid_ = -1;
 
     global_save_ = GlobalSaveData();
     global_save_.non_volatile_globals.assign(program_->non_volatile_global_count, MakeNull());
@@ -450,14 +453,22 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
     }
 
     // 1. Run cooperative threads 0..31 (matching WhiteEternity_FHD.exe 0x43f652).
+    //    When ExitMode(3) is active, only exit_modal_tid_ runs until ExitMode(4) or thread exit.
     const bool fast_skip_pre = IsFastSkipping();
     load_triggered_ = false;
+    if (exit_modal_tid_ >= 0 &&
+        (!std::cmp_less(exit_modal_tid_, kMaxThreads) || !threads_[exit_modal_tid_].active)) {
+        exit_modal_tid_ = -1;
+    }
     bool any_active = false;
     for (uint32_t tid = 0; tid < kMaxThreads; ++tid) {
         if (!threads_[tid].active) {
             continue;
         }
         any_active = true;
+        if (exit_modal_tid_ >= 0 && std::cmp_not_equal(tid, exit_modal_tid_)) {
+            continue;
+        }
         if (!RunThread(tid, dt_ms, max_insns_per_thread, fast_skip_pre)) {
             running_ = false;
             return false;
@@ -558,6 +569,7 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
 
     ++stats_.frames_stepped;
     if (!any_active) {
+        exit_requested_ = true;
         running_ = false;
     }
     return running_;
@@ -954,9 +966,13 @@ SlotSaveData FvpVm::CaptureSlotSnapshot(int32_t slot_id) const {
         }
     }
     if (backends_.render != nullptr) {
-        snap.thumbnail = backends_.render->CaptureThumbnail(
-            static_cast<uint32_t>(global_save_.save_thumb_width),
-            static_cast<uint32_t>(global_save_.save_thumb_height));
+        const uint32_t thumb_w = global_save_.save_thumb_width > 0
+                                     ? static_cast<uint32_t>(global_save_.save_thumb_width)
+                                     : 160u;
+        const uint32_t thumb_h = global_save_.save_thumb_height > 0
+                                     ? static_cast<uint32_t>(global_save_.save_thumb_height)
+                                     : 90u;
+        snap.thumbnail = backends_.render->CaptureThumbnail(thumb_w, thumb_h);
         snap.scene_blob = backends_.render->SerializeSceneState();
     }
     snap.threads.resize(kMaxThreads);
@@ -1018,6 +1034,8 @@ StatusCode FvpVm::RestoreSlotSnapshot(const SlotSaveData& snap) {
             }
         }
     }
+    exit_modal_tid_ = -1;
+    close_requested_ = false;
     if (backends_.render != nullptr && !snap.scene_blob.empty()) {
         (void)backends_.render->RestoreSceneState(snap.scene_blob);
     }

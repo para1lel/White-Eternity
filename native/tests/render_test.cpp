@@ -339,6 +339,52 @@ TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
     }
     EXPECT_GT(opt_max_y, opt_min_y);  // Wrapped to 2 lines
     EXPECT_LT(opt_max_y, 75);         // Both lines fit well inside 80px height!
+
+    // #156 dialogue name-to-body spacing check (exact Base & FD HCB parameters):
+    // Name: prim 552 y=852, slot 8, 450x162, main_px=37, ruby_px=0, TextFormat(8, -4,0,0,0,0,0)
+    // Body: prim 551 y=880, slot 0, 1380x202, main_px=42, ruby_px=19,
+    // TextFormat(0,-4,-5,56,56,-4,-2)
+    tr.TextBuff(8, 450, 162);
+    tr.TextSize(8, 37, 0);
+    tr.TextFormat(8, -4, 0, 0, 0, 0, 0);
+    tr.TextSpeed(8, 0);
+    tr.TextClear(8);
+    tr.TextPrint(8, "落叶");
+
+    tr.TextBuff(3, 1380, 202);
+    tr.TextSize(3, 42, 19);
+    tr.TextFormat(3, -4, -5, 56, 56, -4, -2);
+    tr.TextSpeed(3, 0);
+    tr.TextClear(3);
+    tr.TextPrint(3, "「第一行对话内容」~「第二行对话内容」~「第三行对话内容」");
+
+    const TextBuffer* name_tb = tr.GetBuffer(8);
+    const TextBuffer* body_tb = tr.GetBuffer(3);
+    ASSERT_NE(name_tb, nullptr);
+    ASSERT_NE(body_tb, nullptr);
+    ASSERT_FALSE(name_tb->layout.empty());
+    ASSERT_FALSE(body_tb->layout.empty());
+
+    const int32_t name_world_bottom = 852 + name_tb->layout.front().y;  // 852 + 37 = 889
+    int32_t line1_y = body_tb->layout.front().y;
+    int32_t line2_y = 0;
+    int32_t line3_y = 0;
+    for (const auto& pg : body_tb->layout) {
+        if (pg.y > line1_y && line2_y == 0) {
+            line2_y = pg.y;
+        } else if (line2_y > 0 && pg.y > line2_y && line3_y == 0) {
+            line3_y = pg.y;
+        }
+    }
+    ASSERT_GT(line2_y, line1_y);
+    ASSERT_GT(line3_y, line2_y);
+    const int32_t line_pitch = line2_y - line1_y;                          // 56 px
+    const int32_t internal_gap = line_pitch - 42;                          // 14 px
+    const int32_t line1_world_top = 880 + (line1_y - 42);                  // 880 + 22 = 902
+    const int32_t name_to_body_gap = line1_world_top - name_world_bottom;  // 902 - 889 = 13 px
+    EXPECT_EQ(line_pitch, 56);
+    EXPECT_NEAR(name_to_body_gap, internal_gap, 1);  // Matches internal line gap within 1 px!
+    EXPECT_LT(line3_y + 10, 202);                    // 3 lines fit cleanly inside 202 px height!
 }
 
 TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
@@ -387,6 +433,18 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     scene.PrimGroupOut(252);
     EXPECT_EQ(scene.BuildDrawList().size(), 2U);
 
+    // #160 PrimExitGroup(796) attaches exit/confirm dialog group onto root 0 preserving children!
+    scene.PrimSetTile(798, 10, 710, 440, 500, 200);
+    scene.PrimGroupIn(798, 796);
+    scene.PrimExitGroup(796);
+    const auto exit_list = scene.BuildDrawList();
+    ASSERT_EQ(exit_list.size(), 3U);
+    EXPECT_EQ(exit_list.back().prim_id, 798);
+    EXPECT_TRUE(scene.PrimHit(796, false, 800, 500));
+    scene.PrimGroupOut(796);
+    scene.PrimSetNull(796);
+    EXPECT_EQ(scene.BuildDrawList().size(), 2U);
+
     // PrimSetNull(0) detaches all root children while preserving root group 0 for re-attachment
     scene.PrimSetNull(0);
     EXPECT_TRUE(scene.BuildDrawList().empty());
@@ -406,6 +464,22 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
         }
     }
     EXPECT_GT(blue_pixels, 20U);
+
+    // GraphLoadRgba uploads SaveData(13) thumbnail RGBA into a graph slot with unique monotonic
+    // cache keys so overwriting a save slot invalidates any cached GPU texture!
+    scene.GraphLoadRgba(1700, static_cast<int32_t>(thumb.width), static_cast<int32_t>(thumb.height),
+                        thumb.rgba);
+    ASSERT_NE(scene.GetGraphSlot(1700), nullptr);
+    ASSERT_NE(scene.GetGraphSlot(1700)->image, nullptr);
+    EXPECT_EQ(scene.GetGraphSlot(1700)->image->width, 160U);
+    EXPECT_EQ(scene.GetGraphSlot(1700)->image->height, 90U);
+    EXPECT_EQ(scene.GetGraphSlot(1700)->image->pixels, thumb.rgba);
+    const std::string key_v1 = scene.GetGraphSlot(1700)->canonical_key;
+    scene.GraphLoadRgba(1700, static_cast<int32_t>(thumb.width), static_cast<int32_t>(thumb.height),
+                        thumb.rgba);
+    EXPECT_NE(scene.GetGraphSlot(1700)->canonical_key, key_v1);
+    scene.GraphLoadRgba(1700, 0, 0, {});
+    EXPECT_EQ(scene.GetGraphSlot(1700), nullptr);
 
     // Start MotionMove + MotionAlpha -> HasActiveAnimations() == true
     scene.MotionMove(11, 0, 0, 200, 100, 500, 0, 0);

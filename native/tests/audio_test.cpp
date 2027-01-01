@@ -311,27 +311,44 @@ TEST(VideoBackendTest, MapsCp932PathsToMp4AndTracksState) {
     EXPECT_EQ(we::MapFvpVideoPathToMp4("meffect/001.wmv"), "meffect_001.mp4");
 
     std::string opened;
+    bool ready = false;
     bool done = false;
     we::VideoBackend video(we::VideoBackend::PlatformHooks{
         .open_fn =
             [&](const std::string& mp4, int32_t) {
                 opened = mp4;
+                ready = false;
                 done = false;
                 return true;
             },
-        .state_fn = [&](int32_t) { return done ? 1 : 0; },
-        .stop_fn = [&]() { done = true; },
+        .state_fn =
+            [&](int32_t mode) {
+                if (mode == 0) {
+                    return (ready || done) ? 1 : 0;
+                }
+                return done ? 1 : 0;
+            },
+        .stop_fn =
+            [&]() {
+                ready = false;
+                done = true;
+            },
     });
 
-    EXPECT_TRUE(video.MovieOpen("meffect/001.wmv", 0));
-    EXPECT_EQ(opened, "meffect_001.mp4");
-    EXPECT_EQ(video.MovieState(1), 0);
+    EXPECT_TRUE(video.MovieOpen("movie/01.wmv", 0));
+    EXPECT_EQ(opened, "movie_01.mp4");
+    EXPECT_EQ(video.MovieState(0), 0);  // Not yet ready before first decoded frame
+    EXPECT_EQ(video.MovieState(1), 0);  // Not yet finished
 
+    ready = true;
     video.NotifyFrameAvailable();
+    EXPECT_EQ(video.MovieState(0), 1);  // Ready to lift Dissolve curtain
+    EXPECT_EQ(video.MovieState(1), 0);  // Still playing
     EXPECT_TRUE(video.ConsumeFrameAvailable());
     EXPECT_FALSE(video.ConsumeFrameAvailable());
 
     done = true;
+    EXPECT_EQ(video.MovieState(0), 1);
     EXPECT_EQ(video.MovieState(1), 1);
     video.MovieStop();
     EXPECT_FALSE(video.IsPlaying());

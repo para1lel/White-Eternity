@@ -25,6 +25,13 @@ class MockRenderBackend final : public IRenderBackend {
     void GraphLoad(int32_t slot, std::string_view p) override {
         if (!p.empty()) graph_loads.emplace_back(slot, std::string(p));
     }
+    void GraphLoadRgba(int32_t slot, int32_t width, int32_t height,
+                       std::span<const uint8_t> rgba) override {
+        last_rgba_slot = slot;
+        last_rgba_w = width;
+        last_rgba_h = height;
+        last_rgba_pixels.assign(rgba.begin(), rgba.end());
+    }
     void GraphRgb(int32_t, int32_t, int32_t, int32_t) override {}
     void PartsLoad(int32_t, std::string_view) override {}
     void PartsAssign(int32_t, int32_t) override {}
@@ -138,7 +145,11 @@ class MockRenderBackend final : public IRenderBackend {
     void LipAnim(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) override {}
     void LipSync(int32_t, int32_t) override {}
     SaveThumbnail CaptureThumbnail(uint32_t w, uint32_t h) override {
-        return SaveThumbnail{w, h, std::vector<uint8_t>(w * h * 4, 255)};
+        std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4u, 255u);
+        if (!custom_thumb_rgba.empty() && custom_thumb_rgba.size() == px.size()) {
+            px = custom_thumb_rgba;
+        }
+        return SaveThumbnail{w, h, std::move(px)};
     }
     std::vector<uint8_t> SerializeSceneState() const override { return serialized_scene; }
     bool RestoreSceneState(std::span<const uint8_t> blob) override {
@@ -176,6 +187,11 @@ class MockRenderBackend final : public IRenderBackend {
     bool last_prim_draw_visible = true;
     std::vector<uint8_t> serialized_scene;
     std::vector<uint8_t> restored_scene;
+    std::vector<uint8_t> custom_thumb_rgba;
+    int32_t last_rgba_slot = -1;
+    int32_t last_rgba_w = 0;
+    int32_t last_rgba_h = 0;
+    std::vector<uint8_t> last_rgba_pixels;
 };
 
 class MockAudioBackend final : public IAudioBackend {
@@ -212,13 +228,21 @@ class MockVideoBackend final : public IVideoBackend {
    public:
     bool MovieOpen(std::string_view p, int32_t) override {
         opened.emplace_back(p);
-        playing = true;
-        return true;
+        playing = open_result;
+        ready = false;
+        return open_result;
     }
-    int32_t MovieState(int32_t) const override { return playing ? 0 : 1; }
+    int32_t MovieState(int32_t mode) const override {
+        if (mode == 0) {
+            return (ready || !playing) ? 1 : 0;
+        }
+        return playing ? 0 : 1;
+    }
     void MovieStop() override { playing = false; }
 
+    bool open_result = true;
     bool playing = false;
+    bool ready = false;
     std::vector<std::string> opened;
 };
 
@@ -1123,6 +1147,326 @@ TEST(FvpVmTest, DissolveArgOrderMotionAlphaBoolTypeTextSpeedTimersAndFastSkip) {
     EXPECT_TRUE(vm.IsFastSkipping());
     (void)vm.StepFrame(16);
     EXPECT_EQ(vm.GetGlobalInt(2), 99);
+}
+
+TEST(FvpVmTest, MovieAndMovieStateReturnBoolAndDistinguishReadyVsFinished) {
+    // Mirrors WhiteEternity.hcb 0x064c08..0x064d1a & AstralAirFinale.hcb 0x07b0fe..0x07b210:
+    //   if (Movie("movie/01.wmv", Null) == Null) { G[0] = -1; ret; }
+    //   while (MovieState(0) != Bool(true)) ThreadNext();
+    //   G[0] = 1;  // curtain lifted!
+    //   while (MovieState(1) != Bool(true)) ThreadNext();
+    //   G[0] = 2;  // playback completed!
+    //   ret
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    auto push_str = [&](std::string_view s) {
+        code.push_back(0x0e);
+        code.push_back(static_cast<uint8_t>(s.size() + 1u));
+        code.insert(code.end(), s.begin(), s.end());
+        code.push_back('\0');
+    };
+    auto push_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+    auto patch_u32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            code[at + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFFu);
+        }
+    };
+
+    code.insert(code.end(), {0x01, 0, 0});  // initstack
+    // Movie("movie/01.wmv", Null)
+    push_str("movie/01.wmv");
+    code.push_back(0x08);
+    push_sc(0);
+    // if (temp == Null) -> fail_label
+    code.insert(code.end(), {0x14, 0x08, 0x22, 0x07});
+    const size_t ok_jmp_patch = code.size();
+    push_u32(0);
+    code.insert(code.end(), {0x0c, 0xFF, 0x15, 0, 0, 0x04});  // G[0] = -1; ret
+
+    // wait_ready loop: while (MovieState(0) != Bool(true)) ThreadNext();
+    const uint32_t wait_ready_pc = static_cast<uint32_t>(4u + code.size());
+    patch_u32(ok_jmp_patch, wait_ready_pc);
+    code.insert(code.end(), {0x0c, 0});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x09, 0x23, 0x07});
+    const size_t ready_done_patch = code.size();
+    push_u32(0);
+    push_sc(2);  // ThreadNext()
+    code.push_back(0x06);
+    push_u32(wait_ready_pc);
+
+    // G[0] = 1 (black curtain lifted!)
+    const uint32_t after_ready_pc = static_cast<uint32_t>(4u + code.size());
+    patch_u32(ready_done_patch, after_ready_pc);
+    code.insert(code.end(), {0x0c, 1, 0x15, 0, 0});
+
+    // wait_end loop: while (MovieState(1) != Bool(true)) ThreadNext();
+    const uint32_t wait_end_pc = static_cast<uint32_t>(4u + code.size());
+    code.insert(code.end(), {0x0c, 1});
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x09, 0x23, 0x07});
+    const size_t end_done_patch = code.size();
+    push_u32(0);
+    push_sc(2);  // ThreadNext()
+    code.push_back(0x06);
+    push_u32(wait_end_pc);
+
+    // G[0] = 2; ret
+    const uint32_t after_end_pc = static_cast<uint32_t>(4u + code.size());
+    patch_u32(end_done_patch, after_end_pc);
+    code.insert(code.end(), {0x0c, 2, 0x15, 0, 0, 0x04});
+
+    const auto bin =
+        BuildSyntheticHcb(code, 4, {{2, "Movie"}, {1, "MovieState"}, {0, "ThreadNext"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockVideoBackend video;
+    FvpVm vm(&prog, VmBackends{.video = &video});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    // Frame 1: Movie opens, first frame not ready yet -> stays in MovieState(0) wait (G[0]==0).
+    ASSERT_TRUE(vm.StepFrame(16));
+    ASSERT_EQ(video.opened.size(), 1u);
+    EXPECT_EQ(video.opened[0], "movie/01.wmv");
+    EXPECT_EQ(vm.GetGlobalInt(0), 0);
+
+    // Frame 2: First frame arrives -> MovieState(0) == Bool(true) -> lifts curtain (G[0]==1),
+    //          then enters MovieState(1) playback wait!
+    video.ready = true;
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(vm.GetGlobalInt(0), 1);
+
+    // Frame 3: Still playing -> stays at G[0]==1.
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(vm.GetGlobalInt(0), 1);
+
+    // Frame 4: Video finishes -> MovieState(1) == Bool(true) -> G[0]==2 and exits cleanly.
+    video.playing = false;
+    (void)vm.StepFrame(16);
+    EXPECT_EQ(vm.GetGlobalInt(0), 2);
+
+    // Failure path: MovieOpen returns false -> Movie() == Null -> G[0] == -1.
+    video.open_result = false;
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+    (void)vm.StepFrame(16);
+    EXPECT_EQ(vm.GetGlobalInt(0), -1);
+}
+
+TEST(FvpVmTest, SaveThumbSizeCreateWriteAndSaveData13LoadsThumbnailIntoGraphSlot) {
+    class MemSaveBackend final : public ISaveBackend {
+       public:
+        StatusCode ReadGlobalSave(std::vector<uint8_t>& out) const override {
+            if (global.empty()) return StatusCode::kNotFound;
+            out = global;
+            return StatusCode::kOk;
+        }
+        StatusCode WriteGlobalSave(std::span<const uint8_t> bytes) override {
+            global.assign(bytes.begin(), bytes.end());
+            return StatusCode::kOk;
+        }
+        StatusCode ReadSlotSave(int32_t slot, std::vector<uint8_t>& out) const override {
+            const auto it = slots.find(slot);
+            if (it == slots.end()) return StatusCode::kNotFound;
+            out = it->second;
+            return StatusCode::kOk;
+        }
+        StatusCode WriteSlotSave(int32_t slot, std::span<const uint8_t> bytes) override {
+            slots[slot].assign(bytes.begin(), bytes.end());
+            return StatusCode::kOk;
+        }
+        bool SlotExists(int32_t slot) const override { return slots.contains(slot); }
+        StatusCode DeleteSlotSave(int32_t slot) override {
+            slots.erase(slot);
+            return StatusCode::kOk;
+        }
+        std::vector<uint8_t> global;
+        std::unordered_map<int32_t, std::vector<uint8_t>> slots;
+    };
+
+    // Syscalls: 0=SaveThumbSize(2), 1=SaveCreate(2), 2=ThreadNext(0), 3=SaveWrite(1), 4=SaveData(3)
+    // Frame 1: SaveThumbSize(160, 90); SaveCreate(3, Null); ThreadNext()
+    // Frame 2: SaveWrite(1); G[0] = SaveData(13, 1, 77); G[1] = SaveData(13, 2, 78); ret
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    code.insert(code.end(), {0x01, 0, 0});              // initstack
+    code.insert(code.end(), {0x0b, 160, 0, 0x0c, 90});  // SaveThumbSize(160, 90)
+    push_sc(0);
+    code.insert(code.end(), {0x0c, 3, 0x08});  // SaveCreate(3, Null)
+    push_sc(1);
+    push_sc(2);                          // ThreadNext()
+    code.insert(code.end(), {0x0c, 1});  // SaveWrite(1)
+    push_sc(3);
+    code.insert(code.end(), {0x0c, 13, 0x0c, 1, 0x0c, 77});  // SaveData(13, 1, 77)
+    push_sc(4);
+    code.insert(code.end(), {0x14, 0x15, 0, 0});
+    code.insert(code.end(), {0x0c, 13, 0x0c, 2, 0x0c, 78});  // SaveData(13, 2, 78) (empty slot!)
+    push_sc(4);
+    code.insert(code.end(), {0x14, 0x15, 1, 0, 0x04});
+
+    const auto bin = BuildSyntheticHcb(code, 4,
+                                       {{2, "SaveThumbSize"},
+                                        {2, "SaveCreate"},
+                                        {0, "ThreadNext"},
+                                        {1, "SaveWrite"},
+                                        {3, "SaveData"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockRenderBackend render;
+    render.custom_thumb_rgba.resize(160u * 90u * 4u);
+    for (size_t i = 0; i < render.custom_thumb_rgba.size(); ++i) {
+        render.custom_thumb_rgba[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    MemSaveBackend mem_save;
+    FvpVm vm(&prog, VmBackends{.render = &render, .save = &mem_save});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    ASSERT_TRUE(vm.StepFrame(16));
+    (void)vm.StepFrame(16);
+
+    EXPECT_TRUE(FvpVm::IsTruthy(vm.GetGlobal(0)));
+    EXPECT_FALSE(FvpVm::IsTruthy(vm.GetGlobal(1)));
+    EXPECT_EQ(render.last_rgba_slot, 77);
+    EXPECT_EQ(render.last_rgba_w, 160);
+    EXPECT_EQ(render.last_rgba_h, 90);
+    EXPECT_EQ(render.last_rgba_pixels, render.custom_thumb_rgba);
+}
+
+TEST(FvpVmTest, ExitModeModalAndThreadExitZeroRequestsCleanExit) {
+    class CountingSaveBackend final : public ISaveBackend {
+       public:
+        StatusCode ReadGlobalSave(std::vector<uint8_t>&) const override {
+            return StatusCode::kNotFound;
+        }
+        StatusCode WriteGlobalSave(std::span<const uint8_t> bytes) override {
+            ++global_writes;
+            last_global.assign(bytes.begin(), bytes.end());
+            return StatusCode::kOk;
+        }
+        StatusCode ReadSlotSave(int32_t, std::vector<uint8_t>&) const override {
+            return StatusCode::kNotFound;
+        }
+        StatusCode WriteSlotSave(int32_t, std::span<const uint8_t>) override {
+            return StatusCode::kOk;
+        }
+        bool SlotExists(int32_t) const override { return false; }
+        StatusCode DeleteSlotSave(int32_t) override { return StatusCode::kOk; }
+        int32_t global_writes = 0;
+        std::vector<uint8_t> last_global;
+    };
+
+    // Syscalls: 0=ExitMode(1), 1=ThreadStart(2), 2=ThreadNext(0), 3=ThreadExit(1)
+    // Main thread (tid 0):
+    //   Frame 1: G[0] = ExitMode(0) (Null); G[1] = ExitMode(0) (after RequestWindowClose -> True);
+    //            G[2] = ExitMode(0) (cleared -> Null); ThreadStart(1, worker); ExitMode(3);
+    //            ThreadNext()
+    //   Frame 2: ExitMode(4) (Cancel/No: MUST NOT quit, resumes worker); ThreadNext()
+    //   Frame 3: ThreadNext() (worker increments G[3] again)
+    //   Frame 4: ThreadExit(0) (Yes -> ExitFunc end: flushes save.bin, stops worker, sets exit!)
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    auto push_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+
+    code.insert(code.end(), {0x01, 0, 0});  // initstack 0, 0
+    // G[0] = ExitMode(0)
+    code.insert(code.end(), {0x0c, 0});
+    push_sc(0);
+    code.insert(code.end(), {0x14, 0x15, 0, 0});
+    push_sc(2);  // ThreadNext() -> host calls RequestWindowClose() between Frame 1 and Frame 2
+    // G[1] = ExitMode(0) (True)
+    code.insert(code.end(), {0x0c, 0});
+    push_sc(0);
+    code.insert(code.end(), {0x14, 0x15, 1, 0});
+    // G[2] = ExitMode(0) (Null again)
+    code.insert(code.end(), {0x0c, 0});
+    push_sc(0);
+    code.insert(code.end(), {0x14, 0x15, 2, 0});
+    // ThreadStart(1, worker_pc)
+    code.insert(code.end(), {0x0c, 1, 0x0a});
+    const size_t worker_pc_patch = code.size();
+    push_u32(0);
+    push_sc(1);
+    // ExitMode(3) -> pauses worker thread 1 during Frame 2!
+    code.insert(code.end(), {0x0c, 3});
+    push_sc(0);
+    push_sc(2);  // ThreadNext() (end of Frame 2)
+    // ExitMode(4) -> Cancel/No resumes worker thread 1 in Frame 3 (MUST NOT exit!)
+    code.insert(code.end(), {0x0c, 4});
+    push_sc(0);
+    push_sc(2);  // ThreadNext() (end of Frame 3)
+    // ThreadExit(0) -> clean game exit in Frame 4!
+    code.insert(code.end(), {0x0c, 0});
+    push_sc(3);
+    code.push_back(0x04);
+
+    // Worker thread (tid 1): infinite loop G[3] += 1; ThreadNext();
+    const uint32_t worker_pc = static_cast<uint32_t>(4u + code.size());
+    for (int i = 0; i < 4; ++i) {
+        code[worker_pc_patch + i] = static_cast<uint8_t>((worker_pc >> (i * 8)) & 0xFFu);
+    }
+    code.insert(code.end(), {0x01, 0, 0});
+    const uint32_t loop_pc = static_cast<uint32_t>(4u + code.size());
+    code.insert(code.end(), {0x0f, 3, 0, 0x0c, 1, 0x1a, 0x15, 3, 0});  // G[3] = G[3] + 1
+    push_sc(2);                                                        // ThreadNext()
+    code.push_back(0x06);                                              // JMP loop_pc
+    push_u32(loop_pc);
+
+    const auto bin = BuildSyntheticHcb(
+        code, 4, {{1, "ExitMode"}, {2, "ThreadStart"}, {0, "ThreadNext"}, {1, "ThreadExit"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    CountingSaveBackend save;
+    FvpVm vm(&prog, VmBackends{.save = &save});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    // Frame 1: ExitMode(0) == Null.
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_FALSE(FvpVm::IsTruthy(vm.GetGlobal(0)));
+    EXPECT_FALSE(vm.HasExitRequested());
+
+    // Frame 2: RequestWindowClose -> ExitMode(0) == True once then Null; ExitMode(3) freezes tid 1.
+    vm.RequestWindowClose();
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(static_cast<ValueTag>(vm.GetGlobal(1).tag), ValueTag::kBool);
+    EXPECT_FALSE(FvpVm::IsTruthy(vm.GetGlobal(2)));
+    EXPECT_EQ(vm.GetGlobalInt(3), 0);  // worker was paused by ExitMode(3)!
+    EXPECT_FALSE(vm.HasExitRequested());
+
+    // Frame 3: ExitMode(4) (Cancel/No) resumes worker and MUST NOT request exit!
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(vm.GetGlobalInt(3), 1);  // worker resumed!
+    EXPECT_FALSE(vm.HasExitRequested());
+    EXPECT_TRUE(vm.IsRunning());
+
+    // Frame 4: ThreadExit(0) stops VM + worker, flushes global save, sets HasExitRequested()!
+    EXPECT_FALSE(vm.StepFrame(16));
+    EXPECT_TRUE(vm.HasExitRequested());
+    EXPECT_TRUE(vm.ExitRequested());
+    EXPECT_FALSE(vm.IsRunning());
+    EXPECT_EQ(vm.ActiveThreadCount(), 0);
+    EXPECT_EQ(save.global_writes, 1);
 }
 
 }  // namespace

@@ -747,18 +747,36 @@ SaveThumbnail GlesRenderer::CaptureThumbnail(uint32_t out_w, uint32_t out_h) {
         return thumb;
     }
 
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, scene_fbo_);
+    // Blit upright from the last presented 1920x1080 FBO and flip rows on CPU (immune to Adreno
+    // inverted-blit quirks) so thumb.rgba is guaranteed top-down opaque RGBA8 matching sprites!
+    const uint32_t src_fbo =
+        (has_presented_frame_ && last_present_fbo_ != 0) ? last_present_fbo_ : scene_fbo_;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, thumb_fbo);
-    glBlitFramebuffer(0, 0, kVirtualWidth, kVirtualHeight, 0, static_cast<GLint>(out_h),
-                      static_cast<GLint>(out_w), 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBlitFramebuffer(0, 0, kVirtualWidth, kVirtualHeight, 0, 0, static_cast<GLint>(out_w),
+                      static_cast<GLint>(out_h), GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
     thumb.width = out_w;
     thumb.height = out_h;
-    thumb.rgba.resize(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4U);
+    const size_t row_bytes = static_cast<size_t>(out_w) * 4U;
+    thumb.rgba.resize(row_bytes * static_cast<size_t>(out_h));
     glBindFramebuffer(GL_READ_FRAMEBUFFER, thumb_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glReadPixels(0, 0, static_cast<GLsizei>(out_w), static_cast<GLsizei>(out_h), GL_RGBA,
                  GL_UNSIGNED_BYTE, thumb.rgba.data());
+
+    // OpenGL FBO row 0 is bottom of scene -> flip vertically to top-down RGBA8 & ensure alpha=255.
+    std::vector<uint8_t> tmp_row(row_bytes);
+    for (uint32_t y = 0; y < out_h / 2U; ++y) {
+        uint8_t* top_row = thumb.rgba.data() + static_cast<size_t>(y) * row_bytes;
+        uint8_t* bot_row = thumb.rgba.data() + static_cast<size_t>(out_h - 1U - y) * row_bytes;
+        std::copy(top_row, top_row + row_bytes, tmp_row.begin());
+        std::copy(bot_row, bot_row + row_bytes, top_row);
+        std::copy(tmp_row.begin(), tmp_row.end(), bot_row);
+    }
+    for (size_t i = 3; i < thumb.rgba.size(); i += 4U) {
+        thumb.rgba[i] = 255;
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &thumb_fbo);

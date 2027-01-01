@@ -17,9 +17,12 @@ class VideoPlayerBridge(
     private var surface: Surface? = null
     private val completed = AtomicBoolean(true)
     private val frameDirty = AtomicBoolean(false)
+    private val frameAvailableSeen = AtomicBoolean(false)
     private val firstFrameReady = AtomicBoolean(false)
     private val movieGeneration = AtomicInteger(0)
     private var frameDirtyGeneration: Int = 0
+    private var currentAssetName: String = ""
+    private var loggedFirstFrame: Boolean = false
     private val transformMatrix = FloatArray(16)
     private var oesTextureId: Int = 0
     private var pausedByLifecycle: Boolean = false
@@ -35,6 +38,9 @@ class VideoPlayerBridge(
                             val gen = movieGeneration.get()
                             synchronized(lock) {
                                 frameDirtyGeneration = gen
+                            }
+                            if (!completed.get()) {
+                                frameAvailableSeen.set(true)
                             }
                             frameDirty.set(true)
                             onFrameReady()
@@ -62,25 +68,33 @@ class VideoPlayerBridge(
                 val mp = MediaPlayer()
                 mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
                 afd.close()
+                movieGeneration.incrementAndGet()
+                firstFrameReady.set(false)
+                frameAvailableSeen.set(false)
+                frameDirty.set(false)
+                completed.set(false)
+                pausedByLifecycle = false
+                currentAssetName = mp4AssetName
+                loggedFirstFrame = false
                 surface?.let { mp.setSurface(it) }
                 mp.setOnCompletionListener {
                     completed.set(true)
+                    Log.i(TAG, "VideoPlayerBridge: completed $mp4AssetName")
                     onFrameReady()
                 }
-                mp.setOnErrorListener { _, _, _ ->
+                mp.setOnErrorListener { _, what, extra ->
                     completed.set(true)
+                    Log.w(TAG, "VideoPlayerBridge: error $mp4AssetName (what=$what extra=$extra)")
                     onFrameReady()
                     true
                 }
                 mp.prepare()
-                movieGeneration.incrementAndGet()
-                firstFrameReady.set(false)
-                frameDirty.set(false)
-                completed.set(false)
-                pausedByLifecycle = false
                 mp.start()
                 mediaPlayer = mp
-                Log.i(TAG, "VideoPlayerBridge: playing $mp4AssetName (flags=$flags)")
+                Log.i(
+                    TAG,
+                    "VideoPlayerBridge: playing $mp4AssetName (${mp.videoWidth}x${mp.videoHeight}, flags=$flags)",
+                )
                 true
             } catch (e: Exception) {
                 Log.w(TAG, "VideoPlayerBridge: failed to open $mp4AssetName", e)
@@ -94,9 +108,15 @@ class VideoPlayerBridge(
         }
     }
 
-    fun getMovieState(
-        @Suppress("UNUSED_PARAMETER") mode: Int,
-    ): Int = if (completed.get()) 1 else 0
+    // FVP MovieState(mode) semantics (verified in WhiteEternity.hcb 0x064c87 & 0x064ce0):
+    // - mode == 0: ready to present (first video frame decoded, or completed so caller never hangs)
+    // - mode != 0 (mode == 1): playback completed
+    fun getMovieState(mode: Int): Int =
+        if (mode == 0) {
+            if (firstFrameReady.get() || frameAvailableSeen.get() || completed.get()) 1 else 0
+        } else {
+            if (completed.get()) 1 else 0
+        }
 
     fun stopMovie() {
         synchronized(lock) {
@@ -136,6 +156,10 @@ class VideoPlayerBridge(
             st.getTransformMatrix(transformMatrix)
             if (!completed.get() && frameDirtyGeneration == movieGeneration.get()) {
                 firstFrameReady.set(true)
+                if (!loggedFirstFrame) {
+                    loggedFirstFrame = true
+                    Log.i(TAG, "VideoPlayerBridge: first frame rendered for $currentAssetName")
+                }
             }
             return true
         }
@@ -154,8 +178,11 @@ class VideoPlayerBridge(
         movieGeneration.incrementAndGet()
         completed.set(true)
         firstFrameReady.set(false)
+        frameAvailableSeen.set(false)
         frameDirty.set(false)
         pausedByLifecycle = false
+        currentAssetName = ""
+        loggedFirstFrame = false
         mediaPlayer?.let { mp ->
             try {
                 if (mp.isPlaying) {
@@ -173,6 +200,7 @@ class VideoPlayerBridge(
 
     private fun releaseSurfaceLocked() {
         firstFrameReady.set(false)
+        frameAvailableSeen.set(false)
         frameDirty.set(false)
         surface?.release()
         surface = null

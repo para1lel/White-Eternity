@@ -95,6 +95,8 @@ class FvpVm {
     [[nodiscard]] const VmStats& Stats() const noexcept { return stats_; }
     [[nodiscard]] bool IsRunning() const noexcept { return running_; }
     [[nodiscard]] bool HasExitRequested() const noexcept { return exit_requested_; }
+    [[nodiscard]] bool ExitRequested() const noexcept { return exit_requested_; }
+    void RequestWindowClose() noexcept { close_requested_ = true; }
     [[nodiscard]] bool IsFastSkipping() const noexcept;
     [[nodiscard]] bool NeedsImmediateTick() const noexcept;
     [[nodiscard]] int32_t ActiveThreadCount() const noexcept;
@@ -341,10 +343,12 @@ class FvpVm {
     std::string last_error_;
     bool running_ = false;
     bool exit_requested_ = false;
+    bool close_requested_ = false;
     bool in_title_menu_ = false;
     bool ctrl_masked_ = false;
     bool control_pulse_pending_ = false;
     int32_t exit_mode_ = 0;
+    int32_t exit_modal_tid_ = -1;
     VmStats stats_{};
 };
 

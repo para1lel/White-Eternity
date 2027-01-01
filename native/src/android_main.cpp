@@ -684,6 +684,7 @@ void android_main(android_app* app) {
 
     int64_t last_tick_ms = NowMonotonicMs();
     we::RenderMode mode = we::RenderMode::kActiveAnimating;
+    bool exited_by_game = false;
 
     // Demand-driven hybrid render loop:
     // - ACTIVE_ANIMATING: poll non-blocking (0 ms), render via GlesRenderer, SwappyGL_swap (60 Hz).
@@ -738,6 +739,9 @@ void android_main(android_app* app) {
         rt.engine.Input().EndFrame();
 
         if (rt.engine.HasExitRequested()) {
+            exited_by_game = true;
+            __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                "Game requested clean exit; flushing saves and finishing activity");
             GameActivity_finish(app->activity);
             ctx.running = false;
             break;
@@ -764,7 +768,12 @@ void android_main(android_app* app) {
     DestroyVideoOesTexture(ctx);
     ctx.renderer.OnSurfaceDestroyed();
     ctx.egl.Shutdown();
-    rt.engine.Shutdown();
+    if (exited_by_game) {
+        rt.engine.ResetGame();
+        rt.assets_bootstrapped = false;
+    } else {
+        rt.engine.Shutdown();
+    }
     rt.oboe_driver.Stop();
     {
         std::scoped_lock lock(rt.mutex);

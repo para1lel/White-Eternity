@@ -561,6 +561,38 @@ void SceneState::GraphLoad(int32_t slot, std::string_view raw_cp932_path) {
     dirty_ = true;
 }
 
+void SceneState::GraphLoadRgba(int32_t slot, int32_t width, int32_t height,
+                               std::span<const uint8_t> rgba) {
+    if (width <= 0 || height <= 0) {
+        graphs_.erase(slot);
+        dirty_ = true;
+        return;
+    }
+    const size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
+    if (rgba.size() < expected) {
+        graphs_.erase(slot);
+        dirty_ = true;
+        return;
+    }
+    auto img = std::make_shared<DecodedImage>();
+    img->width = static_cast<uint32_t>(width);
+    img->height = static_cast<uint32_t>(height);
+    img->offset_x = 0;
+    img->offset_y = 0;
+    img->frame_index = 0;
+    img->nvsg_type = static_cast<uint8_t>(NvsgType::kBgra32);
+    img->format = PixelFormat::kRgba8;
+    img->pixels.assign(rgba.begin(), rgba.begin() + static_cast<ptrdiff_t>(expected));
+
+    auto& gs = graphs_[slot];
+    gs.canonical_key = "__thumb_" + std::to_string(slot) + "_" + std::to_string(++thumb_gen_);
+    gs.r = 100;
+    gs.g = 100;
+    gs.b = 100;
+    gs.image = std::move(img);
+    dirty_ = true;
+}
+
 void SceneState::GraphRgb(int32_t slot, int32_t r, int32_t g, int32_t b) {
     auto& gs = graphs_[slot];
     gs.r = std::clamp(r, 0, 200);
@@ -900,17 +932,18 @@ void SceneState::PrimGroupOut(int32_t prim_id) {
 }
 
 void SceneState::PrimExitGroup(int32_t prim_id) {
-    if (!ValidNode(prim_id)) {
+    // Verified WhiteEternity.hcb 0x089935 / 0x041536 & AstralAirFinale.hcb 0x0a4715 / 0x05a7c8:
+    // Registers the top-most exit/confirm modal group (e.g. 796 menu_exit_mes, 797 menu_byebye)
+    // onto root 0 without clearing its children!
+    if (!ValidPrim(prim_id)) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    for (int32_t child : p.children) {
-        if (ValidPrim(child)) {
-            prims_[static_cast<size_t>(child)].parent_id = -1;
-        }
+    if (p.kind == PrimKind::kNull) {
+        p.kind = PrimKind::kGroup;
     }
-    p.children.clear();
-    dirty_ = true;
+    p.visible = true;
+    PrimGroupIn(prim_id, 0);
 }
 
 void SceneState::PrimGroupMove(int32_t prim_id, int32_t target_parent_id) {
@@ -2140,6 +2173,7 @@ std::vector<uint8_t> SceneState::SerializeSceneState() const {
         w.WritePod(tb.shadow_dist_px);
         w.WritePod(tb.char_space_px);
         w.WritePod(tb.line_space_px);
+        w.WritePod(tb.format_line_pitch);
         w.WriteBool(tb.outline_enabled);
         w.WriteBool(tb.shadow_enabled);
         w.WritePod(tb.speed);
@@ -2361,9 +2395,10 @@ bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
             !r.ReadPod(tb.ruby_px) || !r.ReadPod(tb.outline_main_px) ||
             !r.ReadPod(tb.outline_ruby_px) || !r.ReadPod(tb.shadow_dist_px) ||
             !r.ReadPod(tb.char_space_px) || !r.ReadPod(tb.line_space_px) ||
-            !r.ReadBool(tb.outline_enabled) || !r.ReadBool(tb.shadow_enabled) ||
-            !r.ReadPod(tb.speed) || !r.ReadBool(tb.paused) || !r.ReadBool(tb.instant_skip) ||
-            !r.ReadPod(tb.revealed_progress) || !r.ReadPod(k_count) || k_count > 4096U) {
+            !r.ReadPod(tb.format_line_pitch) || !r.ReadBool(tb.outline_enabled) ||
+            !r.ReadBool(tb.shadow_enabled) || !r.ReadPod(tb.speed) || !r.ReadBool(tb.paused) ||
+            !r.ReadBool(tb.instant_skip) || !r.ReadPod(tb.revealed_progress) ||
+            !r.ReadPod(k_count) || k_count > 4096U) {
             return false;
         }
         tb.kinsoku.reserve(k_count);
@@ -2401,7 +2436,7 @@ bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
 
     if (vfs_ != nullptr) {
         for (auto& [slot, gs] : graphs_) {
-            if (!gs.canonical_key.empty()) {
+            if (!gs.canonical_key.empty() && !gs.canonical_key.starts_with("__thumb_")) {
                 gs.image = image_cache_.GetOrDecode(*vfs_, gs.canonical_key, 0);
             }
         }
