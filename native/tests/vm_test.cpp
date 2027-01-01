@@ -1469,5 +1469,143 @@ TEST(FvpVmTest, ExitModeModalAndThreadExitZeroRequestsCleanExit) {
     EXPECT_EQ(save.global_writes, 1);
 }
 
+TEST(FvpVmTest, TextTestReadBitsetAndReadOnlySkipStopsAtUnreadBaseAndFd) {
+    // Helper to build a synthetic HCB with configurable volatile/non-volatile global counts
+    // matching Base (1867/2060) and FD (1935/2813).
+    auto build_hcb_with_globals = [](const std::vector<uint8_t>& code, uint16_t vol_count,
+                                     uint16_t nv_count,
+                                     const std::vector<std::pair<uint8_t, std::string>>& scs) {
+        std::vector<uint8_t> buf;
+        auto push_u16 = [&](uint16_t v) {
+            buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+            buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        };
+        auto push_u32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) {
+                buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+            }
+        };
+        push_u32(static_cast<uint32_t>(4u + code.size()));
+        buf.insert(buf.end(), code.begin(), code.end());
+        push_u32(4u);  // entry_point
+        push_u16(vol_count);
+        push_u16(nv_count);
+        push_u16(14u);
+        buf.push_back(5u);
+        buf.insert(buf.end(), {'T', 'e', 's', 't', '\0'});
+        push_u16(static_cast<uint16_t>(scs.size()));
+        for (const auto& [argc, name] : scs) {
+            buf.push_back(argc);
+            buf.push_back(static_cast<uint8_t>(name.size() + 1u));
+            buf.insert(buf.end(), name.begin(), name.end());
+            buf.push_back('\0');
+        }
+        push_u16(0u);
+        return buf;
+    };
+
+    // Part 1: Verify TextTest(ConstStr) marks read_bitset and returns Bool(true) ONLY when unread,
+    //         Null when already read, while TextTest(Int) delegates to renderer typewriter state.
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    code.insert(code.end(), {0x01, 0, 0});  // initstack 0, 0
+    // G[237] = ConstStr("Line1") (payload points to string text after opcode 0x0e + len byte)
+    const uint32_t line1_offset = static_cast<uint32_t>(4u + code.size() + 2u);
+    code.insert(code.end(), {0x0e, 6, 'L', 'i', 'n', 'e', '1', '\0'});
+    code.insert(code.end(), {0x15, 237, 0});  // POPG G[237]
+    // First visit: G[0] = TextTest(G[237]) -> Bool(true) (UNREAD / 未読)
+    code.insert(code.end(), {0x0f, 237, 0});
+    push_sc(0);
+    code.insert(code.end(), {0x14, 0x15, 0, 0});
+    // Second visit: G[1] = TextTest(G[237]) -> Null (ALREADY READ / 既読)
+    code.insert(code.end(), {0x0f, 237, 0});
+    push_sc(0);
+    code.insert(code.end(), {0x14, 0x15, 1, 0});
+    // Renderer fallback: G[2] = TextTest(Int(0)) -> ren->TextTest(0)
+    code.insert(code.end(), {0x0c, 0});
+    push_sc(0);
+    code.insert(code.end(), {0x14, 0x15, 2, 0});
+    // Keep thread alive for IsFastSkipping() matrix verification via ThreadNext loop
+    const uint32_t spin_pc = static_cast<uint32_t>(4u + code.size());
+    push_sc(1);  // ThreadNext()
+    code.push_back(0x06);
+    for (int i = 0; i < 4; ++i) {
+        code.push_back(static_cast<uint8_t>((spin_pc >> (i * 8)) & 0xFFu));
+    }
+
+    struct EditionCase {
+        uint16_t vol_count;
+        uint16_t nv_count;
+        uint16_t skip_mode_g;
+        uint16_t skip_active_g;
+        uint16_t ctrl_all_g;
+    };
+    const EditionCase cases[] = {
+        {1867u, 2060u, 1883u, 1884u, 1904u},  // Base (WhiteEternity.hcb)
+        {1935u, 2813u, 1951u, 1952u, 1970u},  // FD (AstralAirFinale.hcb)
+    };
+
+    for (const auto& ed : cases) {
+        const auto bin = build_hcb_with_globals(code, ed.vol_count, ed.nv_count,
+                                                {{1, "TextTest"}, {0, "ThreadNext"}});
+        HcbProgram prog;
+        ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+        MockRenderBackend render;
+        MockInputBackend input;
+        render.text_test_active = true;
+
+        FvpVm vm(&prog, VmBackends{.render = &render, .input = &input});
+        ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+        ASSERT_TRUE(vm.StepFrame(16));
+
+        // 1. TextTest(ConstStr) semantics
+        EXPECT_EQ(static_cast<ValueTag>(vm.GetGlobal(0).tag), ValueTag::kBool);
+        EXPECT_EQ(static_cast<ValueTag>(vm.GetGlobal(1).tag), ValueTag::kNull);
+        EXPECT_TRUE(vm.GlobalSave().IsTextRead(line1_offset));
+        EXPECT_EQ(static_cast<ValueTag>(vm.GetGlobal(2).tag), ValueTag::kBool);
+
+        // 2. Read-only mode (G[skip_mode] = 0, G[ctrl_all] = Null):
+        vm.SetGlobalInt(ed.skip_mode_g, 0);
+        vm.SetGlobal(ed.ctrl_all_g, FvpVm::MakeNull());
+
+        // 2a. In-game SKIP ON + READ line (G[239] == Null) -> fast-skip active!
+        vm.SetGlobalInt(ed.skip_active_g, 1);
+        vm.SetGlobal(239, FvpVm::MakeNull());
+        EXPECT_TRUE(vm.IsFastSkipping());
+
+        // 2b. In-game SKIP ON + UNREAD line (G[239] == Bool(true)) -> MUST STOP!
+        vm.SetGlobal(239, FvpVm::MakeBool(true));
+        EXPECT_FALSE(vm.IsFastSkipping());
+        ASSERT_TRUE(vm.StepFrame(16));
+        EXPECT_GT(render.last_anim_dt, 0);
+
+        // 2c. In-game SKIP ON + UNREAD line + 全部跳过 (G[skip_mode] = 1) -> fast-skip active!
+        vm.SetGlobalInt(ed.skip_mode_g, 1);
+        EXPECT_TRUE(vm.IsFastSkipping());
+
+        // 2d. Ctrl held + read-only (G[skip_mode] = 0, G[ctrl_all] = Null) + UNREAD -> MUST STOP!
+        vm.SetGlobalInt(ed.skip_active_g, 0);
+        vm.SetGlobalInt(ed.skip_mode_g, 0);
+        input.state = InputBitMask(InputBit::kCtrl);
+        EXPECT_FALSE(vm.IsFastSkipping());
+        ASSERT_TRUE(vm.StepFrame(16));
+        EXPECT_GT(render.last_anim_dt, 0);
+
+        // 2e. Ctrl held + READ line (G[239] == Null) -> fast-skip active!
+        vm.SetGlobal(239, FvpVm::MakeNull());
+        EXPECT_TRUE(vm.IsFastSkipping());
+
+        // 2f. Ctrl held + UNREAD line + Ctrl全部跳过 (G[ctrl_all] = Bool(true)) -> fast-skip!
+        vm.SetGlobal(239, FvpVm::MakeBool(true));
+        vm.SetGlobal(ed.ctrl_all_g, FvpVm::MakeBool(true));
+        EXPECT_TRUE(vm.IsFastSkipping());
+    }
+}
+
 }  // namespace
 }  // namespace we::vm

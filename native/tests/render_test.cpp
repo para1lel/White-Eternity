@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -340,32 +341,90 @@ TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
     EXPECT_GT(opt_max_y, opt_min_y);  // Wrapped to 2 lines
     EXPECT_LT(opt_max_y, 75);         // Both lines fit well inside 80px height!
 
-    // #156 dialogue name-to-body spacing check (exact Base & FD HCB parameters):
-    // Name: prim 552 y=852, slot 8, 450x162, main_px=37, ruby_px=0, TextFormat(8, -4,0,0,0,0,0)
-    // Body: prim 551 y=880, slot 0, 1380x202, main_px=42, ruby_px=19,
-    // TextFormat(0,-4,-5,56,56,-4,-2)
+    // #156 & #173 dialogue name-to-body pixel bounding-box check (exact Base & FD HCB parameters):
+    // Name: prim 552 y=852, slot 8, 450x162, main_px=37, ruby_px=0, outline=7, shadow=5
+    // Body: prim 551 y=880, slot 3, 1380x202, main_px=42, ruby_px=19, outline=5/4, shadow=5,
+    //       TextFormat(slot, -4, -5, 56, 56, -4, -2)
+    auto find_alpha_y_bounds = [](const TextBuffer& buf, int32_t y_min_row,
+                                  int32_t y_max_row) -> std::pair<int32_t, int32_t> {
+        int32_t top = buf.height;
+        int32_t bot = -1;
+        const int32_t y0 = std::max(0, y_min_row);
+        const int32_t y1 = std::min(buf.height, y_max_row);
+        for (int32_t y = y0; y < y1; ++y) {
+            const uint8_t* row = buf.rgba_surface.data() +
+                                 static_cast<size_t>(y) * static_cast<size_t>(buf.width) * 4U;
+            for (int32_t x = 0; x < buf.width; ++x) {
+                if (row[static_cast<size_t>(x) * 4U + 3U] > 0U) {
+                    top = std::min(top, y);
+                    bot = std::max(bot, y);
+                    break;
+                }
+            }
+        }
+        return {top, bot};
+    };
+
     tr.TextBuff(8, 450, 162);
     tr.TextSize(8, 37, 0);
+    tr.TextOutSize(8, 7, 4);
+    tr.TextShadowDist(8, 5);
+    tr.TextColor(8, 0, 1, 1);
     tr.TextFormat(8, -4, 0, 0, 0, 0, 0);
     tr.TextSpeed(8, 0);
     tr.TextClear(8);
-    tr.TextPrint(8, "落叶");
+    tr.TextPrint(8, "叶月");
+    const TextBuffer* name_tb = tr.PrepareSurface(8);
+    ASSERT_NE(name_tb, nullptr);
+    const auto [name_local_top, name_local_bot] = find_alpha_y_bounds(*name_tb, 0, name_tb->height);
+    ASSERT_GE(name_local_bot, name_local_top);
+    const int32_t name_world_px_bot = 852 + name_local_bot;
 
     tr.TextBuff(3, 1380, 202);
     tr.TextSize(3, 42, 19);
+    tr.TextOutSize(3, 5, 4);
+    tr.TextShadowDist(3, 5);
+    tr.TextColor(3, 0, 1, 1);
     tr.TextFormat(3, -4, -5, 56, 56, -4, -2);
     tr.TextSpeed(3, 0);
+
+    // Simulate HCB 0x05c943 fast-forward shout/whisper/reset sequence passing ruby_px=0 (Null):
+    // MUST preserve ruby_px=19 and NEVER collapse top_band onto speaker name!
+    tr.TextSize(3, 64, 0);
+    EXPECT_EQ(tr.GetBuffer(3)->ruby_px, 19);
+    tr.TextClear(3);
+    tr.TextPrint(3, "「大喊！」");
+    const TextBuffer* shout_tb = tr.PrepareSurface(3);
+    ASSERT_NE(shout_tb, nullptr);
+    const auto [shout_top, shout_bot] = find_alpha_y_bounds(*shout_tb, 0, shout_tb->height);
+    ASSERT_GE(shout_bot, shout_top);
+    EXPECT_GT(880 + shout_top, name_world_px_bot);  // Zero overlap even when shouting (64px)!
+
+    tr.TextSize(3, 21, 0);
+    tr.TextClear(3);
+    tr.TextPrint(3, "「小声……」");
+    const TextBuffer* whisper_tb = tr.PrepareSurface(3);
+    ASSERT_NE(whisper_tb, nullptr);
+    const auto [whisper_top, whisper_bot] = find_alpha_y_bounds(*whisper_tb, 0, whisper_tb->height);
+    ASSERT_GE(whisper_bot, whisper_top);
+    EXPECT_GT(880 + whisper_top, name_world_px_bot);  // Zero overlap even when whispering (21px)!
+
+    // Reset back to normal 42px with ruby_px=0 (Null) — exact HCB 0x05ca2f sequence!
+    tr.TextSize(3, 42, 0);
+    EXPECT_EQ(tr.GetBuffer(3)->ruby_px, 19);
     tr.TextClear(3);
     tr.TextPrint(3, "「第一行对话内容」~「第二行对话内容」~「第三行对话内容」");
-
-    const TextBuffer* name_tb = tr.GetBuffer(8);
-    const TextBuffer* body_tb = tr.GetBuffer(3);
-    ASSERT_NE(name_tb, nullptr);
+    const TextBuffer* body_tb = tr.PrepareSurface(3);
     ASSERT_NE(body_tb, nullptr);
-    ASSERT_FALSE(name_tb->layout.empty());
     ASSERT_FALSE(body_tb->layout.empty());
 
-    const int32_t name_world_bottom = 852 + name_tb->layout.front().y;  // 852 + 37 = 889
+    const auto [body_local_top, body_local_bot] = find_alpha_y_bounds(*body_tb, 0, body_tb->height);
+    ASSERT_GE(body_local_bot, body_local_top);
+    EXPECT_GT(880 + body_local_top,
+              name_world_px_bot);    // ZERO pixel overlap (incl. outline+shadow)!
+    EXPECT_LT(body_local_bot, 201);  // 3 full lines + shadow fit inside 202px!
+
+    // Verify plain line pitch == 56 px & name-to-body gap matches internal spacing cleanly
     int32_t line1_y = body_tb->layout.front().y;
     int32_t line2_y = 0;
     int32_t line3_y = 0;
@@ -378,13 +437,24 @@ TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
     }
     ASSERT_GT(line2_y, line1_y);
     ASSERT_GT(line3_y, line2_y);
-    const int32_t line_pitch = line2_y - line1_y;                          // 56 px
-    const int32_t internal_gap = line_pitch - 42;                          // 14 px
-    const int32_t line1_world_top = 880 + (line1_y - 42);                  // 880 + 22 = 902
-    const int32_t name_to_body_gap = line1_world_top - name_world_bottom;  // 902 - 889 = 13 px
-    EXPECT_EQ(line_pitch, 56);
-    EXPECT_NEAR(name_to_body_gap, internal_gap, 1);  // Matches internal line gap within 1 px!
-    EXPECT_LT(line3_y + 10, 202);                    // 3 lines fit cleanly inside 202 px height!
+    EXPECT_EQ(line2_y - line1_y, 56);
+    EXPECT_EQ(line3_y - line2_y, 56);
+
+    // Line 1 with [ruby|base] directly under speaker name: ZERO pixel overlap incl. ruby outline!
+    tr.TextClear(3);
+    tr.TextPrint(3, "[ｅｌｆｉｎ|能力者]和[ｒｕｎｅ|能力]~第二行内容");
+    const TextBuffer* ruby_tb = tr.PrepareSurface(3);
+    ASSERT_NE(ruby_tb, nullptr);
+    const auto [ruby_local_top, ruby_local_bot] = find_alpha_y_bounds(*ruby_tb, 0, ruby_tb->height);
+    ASSERT_GE(ruby_local_bot, ruby_local_top);
+    EXPECT_GT(880 + ruby_local_top, name_world_px_bot);  // ZERO overlap even on Line 1 ruby!
+    EXPECT_LT(ruby_local_bot, 201);
+
+    // Backlog TextFormat(..., p4=5, ...) must NOT trigger dialogue format_line_pitch!
+    tr.TextBuff(4, 1000, 120);
+    tr.TextSize(4, 34, 0);
+    tr.TextFormat(4, -4, 6, 5, 5, -2, -2);
+    EXPECT_EQ(tr.GetBuffer(4)->format_line_pitch, 0);
 }
 
 TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
@@ -880,6 +950,34 @@ TEST(SceneStateTest, SnapshotSerializeAndRestoreReplacesStaleSceneCompletely) {
     } else {
         ASSERT_EQ(restored_cmds.size(), 2U);  // tile 12, text 20
     }
+
+    // Backward-compat regression (#170): construct an exact v1.0 (WESC v2, WITHOUT
+    // format_line_pitch) blob from snap by patching version 3->2 and stripping the 4-byte
+    // format_line_pitch field from the serialized TextBuffer, then verify clean restore!
+    std::vector<uint8_t> v2_blob = snap;
+    ASSERT_GE(v2_blob.size(), 8U);
+    EXPECT_EQ(v2_blob[4], 3U);  // Current version == 3
+    v2_blob[4] = 2U;            // Downgrade header version to v1.0 (WESC v2)
+    // Locate "星辰恋曲的白色永恒" inside v2_blob; format_line_pitch sits directly before:
+    // outline_enabled(1) + shadow_enabled(1) + speed(4) + paused(1) + instant_skip(1) +
+    // revealed_progress(4) + kinsoku_count(4) + str_len(4) = 20 bytes before raw_utf8!
+    const std::string needle = "星辰恋曲的白色永恒";
+    const std::string_view blob_sv(reinterpret_cast<const char*>(v2_blob.data()), v2_blob.size());
+    const size_t needle_pos = blob_sv.find(needle);
+    ASSERT_NE(needle_pos, std::string_view::npos);
+    ASSERT_GT(needle_pos, 32U);
+    const size_t pitch_off = needle_pos - 24U;
+    v2_blob.erase(v2_blob.begin() + static_cast<ptrdiff_t>(pitch_off),
+                  v2_blob.begin() + static_cast<ptrdiff_t>(pitch_off + 4U));
+
+    scene.PrimSetNull(0);
+    scene.TextClear(0);
+    ASSERT_TRUE(scene.RestoreSceneState(v2_blob));
+    const TextBuffer* v2_tb = scene.Text().GetBuffer(0);
+    ASSERT_NE(v2_tb, nullptr);
+    EXPECT_EQ(v2_tb->raw_utf8, needle);
+    EXPECT_EQ(v2_tb->width, 800);
+    EXPECT_FLOAT_EQ(scene.Camera().x, 25.0F);
     scene.SetVfs(nullptr);
 }
 

@@ -229,7 +229,9 @@ const AtlasGlyph* GlyphAtlas::GetOrRasterize(uint32_t codepoint, uint16_t pixel_
 
     if (outline_px > 0 && impl_->stroker != nullptr) {
         if (FT_Get_Glyph(impl_->ft_face->glyph, &ft_glyph) == 0) {
-            FT_Stroker_Set(impl_->stroker, static_cast<FT_Fixed>(outline_px) * 64,
+            // FVP TextOutSize specifies total border diameter in pixels; FreeType stroker takes
+            // half-width radius in 26.6 fixed-point (outline_px * 32 = outline_px / 2.0 px).
+            FT_Stroker_Set(impl_->stroker, static_cast<FT_Fixed>(outline_px) * 32,
                            FT_STROKER_LINECAP_ROUND, FT_STROKER_LINEJOIN_ROUND, 0);
             FT_Glyph_StrokeBorder(&ft_glyph, impl_->stroker, 0, 1);
             if (FT_Glyph_To_Bitmap(&ft_glyph, FT_RENDER_MODE_NORMAL, nullptr, 1) == 0) {
@@ -440,13 +442,13 @@ void TextRenderer::TextFormat(int32_t slot, int32_t p1, int32_t /*p2*/, int32_t 
     // Verified WhiteEternity.hcb 0x057470 / AstralAirFinale.hcb 0x06decc:
     // TextFormat(slot, char_pad, line_pad, cell_w, line_pitch, ..., ...) — p3/p4 are cell width
     // and vertical line pitch (e.g. 56 px for 42 px dialogue font = 14 px gap), NOT top/right
-    // margins!
+    // margins! Guard p4 >= 24 so backlog slots passing small padding (e.g. p4=5) are unaffected.
     buf.align = p1;
     buf.margin_left = 0;
     buf.margin_right = 0;
     buf.margin_top = 0;
     buf.margin_bottom = 0;
-    buf.format_line_pitch = (p4 > 0) ? p4 : 0;
+    buf.format_line_pitch = (p4 >= 24) ? p4 : 0;
     buf.surface_dirty = true;
 }
 
@@ -500,8 +502,17 @@ void TextRenderer::TextSize(int32_t slot, int32_t main_px, int32_t ruby_px) {
         return;
     }
     auto& buf = buffers_[static_cast<size_t>(slot)];
-    buf.main_px = std::clamp(main_px, 8, 128);
-    buf.ruby_px = std::clamp(ruby_px, 0, 64);
+    // Verified in WhiteEternity.hcb 0x057650 / 0x05c943..0x05ca3e & AstralAirFinale.hcb:
+    // HCB calls TextSize(0, scaled_main_px, Null) on shout/whisper/reset dialogue lines during
+    // gameplay and fast-forward; Null (0) MUST preserve the existing main_px / ruby_px (e.g. 19)
+    // instead of wiping ruby_px to 0 (which previously collapsed top_band and caused dialogue
+    // line 1 to overlap speaker name prim 552!).
+    if (main_px > 0) {
+        buf.main_px = std::clamp(main_px, 8, 128);
+    }
+    if (ruby_px > 0) {
+        buf.ruby_px = std::clamp(ruby_px, 0, 64);
+    }
     buf.surface_dirty = true;
 }
 
@@ -695,13 +706,24 @@ void TextRenderer::RebuildLayout(TextBuffer& buf) {
     const bool has_ruby = std::ranges::any_of(
         tokens, [](const RichTextToken& tok) { return tok.kind == RichTextToken::Kind::kRuby; });
     const int32_t max_x = (buf.width > 0) ? (buf.width - buf.margin_right) : 1800;
-    const int32_t ruby_band = (has_ruby && buf.ruby_px > 0) ? (buf.ruby_px + 2) : 0;
-    // Reserve a consistent ruby top band on dialogue slots (ruby_px > 0 && format_line_pitch > 0)
-    // so dialogue line 1 sits at a uniform gap below speaker name (prim 552 y=852..889 vs prim 551
-    // y=880: top_band = 22 -> visual gap 14 px == internal 56-42 = 14 px line gap!), while leaving
-    // non-ruby compact boxes (e.g. OPTION 390x80 preview where format_line_pitch == 0) untouched.
-    const int32_t top_band =
-        (buf.ruby_px > 0 && (has_ruby || buf.format_line_pitch > 0)) ? (buf.ruby_px + 3) : 0;
+    const bool is_dialogue_slot = (buf.format_line_pitch >= 24);
+    const int32_t eff_ruby_px = (buf.ruby_px > 0) ? buf.ruby_px : (is_dialogue_slot ? 19 : 0);
+    const int32_t ruby_band = (has_ruby && eff_ruby_px > 0) ? std::max(eff_ruby_px - 3, 12) : 0;
+    // Reserve a speaker-name-safe top band on dialogue slots (format_line_pitch >= 24, even if
+    // restored from an older v1.0 save whose ruby_px was 0!):
+    // - Plain dialogue: top_band = 24 px -> world line 1 fill starts at ~911 (outline ~908),
+    //   strictly below speaker name prim 552 (y=852, fill bottom ~894, outline ~898, shadow ~903)
+    //   and matching internal 56 px pitch gap (~16-17 px) while fitting 3 full lines in h=202!
+    // - Dialogue with [ruby|base]: top_band = 38 px -> world line 1 ruby outline starts at ~904,
+    //   still strictly below speaker name shadow (~903) with ZERO overlap!
+    // - Non-dialogue compact slots (OPTION 390x80 preview, speaker name, backlog): untouched (0).
+    int32_t top_band = 0;
+    if (is_dialogue_slot) {
+        top_band = (has_ruby && eff_ruby_px > 0) ? std::max(38, eff_ruby_px * 2)
+                                                 : std::max(24, eff_ruby_px + 5);
+    } else if (has_ruby && buf.ruby_px > 0) {
+        top_band = buf.ruby_px + 3;
+    }
     const int32_t line_advance =
         std::max(buf.format_line_pitch, buf.main_px + std::max(ruby_band, buf.line_space_px));
 
@@ -799,24 +821,24 @@ void TextRenderer::RebuildLayout(TextBuffer& buf) {
                 pen_x += base_advs[i];
             }
 
-            if (buf.ruby_px > 0 && !tok.ruby_cps.empty()) {
+            if (eff_ruby_px > 0 && !tok.ruby_cps.empty()) {
                 int32_t ruby_total_w = 0;
                 std::vector<int32_t> ruby_advs;
                 ruby_advs.reserve(tok.ruby_cps.size());
                 for (uint32_t rcp : tok.ruby_cps) {
                     bool is_g = false;
-                    const int32_t a = measure_advance(rcp, buf.ruby_px, is_g);
+                    const int32_t a = measure_advance(rcp, eff_ruby_px, is_g);
                     ruby_advs.push_back(a);
                     ruby_total_w += a;
                 }
                 int32_t rx = base_start_x + (base_total_w - ruby_total_w) / 2;
-                const int32_t ry = baseline_y - buf.main_px - 2;
+                const int32_t ry = baseline_y - std::max(buf.main_px - 4, (buf.main_px * 9) / 10);
                 for (size_t i = 0; i < tok.ruby_cps.size(); ++i) {
                     PositionedGlyph rpg{};
                     rpg.x = rx;
                     rpg.y = ry;
                     rpg.codepoint = tok.ruby_cps[i];
-                    rpg.pixel_size = static_cast<uint16_t>(buf.ruby_px);
+                    rpg.pixel_size = static_cast<uint16_t>(eff_ruby_px);
                     rpg.outline_px =
                         static_cast<uint8_t>(buf.outline_enabled ? buf.outline_ruby_px : 0);
                     rpg.reveal_order = first_base_reveal;

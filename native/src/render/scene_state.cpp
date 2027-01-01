@@ -14,7 +14,8 @@ namespace {
 
 constexpr int kMaxHierarchyDepth = 32;
 constexpr char kSceneSnapMagic[4] = {'W', 'E', 'S', 'C'};
-constexpr uint32_t kSceneSnapVersion = 2U;
+constexpr uint32_t kSceneSnapVersion =
+    3U;  // v1=legacy anim, v2=v1.0 release, v3=+format_line_pitch
 
 class BinaryWriter {
    public:
@@ -2206,7 +2207,7 @@ bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
     uint32_t version = 0;
     if (!r.ReadBytes(magic, sizeof(magic)) ||
         std::memcmp(magic, kSceneSnapMagic, sizeof(kSceneSnapMagic)) != 0 || !r.ReadPod(version) ||
-        version != kSceneSnapVersion) {
+        version < 1U || version > kSceneSnapVersion) {
         return false;
     }
 
@@ -2325,21 +2326,34 @@ bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
                 p.children.push_back(child);
             }
         }
-        uint32_t anim_idx_raw = 0;
-        uint32_t anim_frame_count = 0;
         if (!r.ReadMotion(p.motion_alpha) || !r.ReadMotion(p.motion_move) ||
             !r.ReadMotion(p.motion_rot) || !r.ReadMotion(p.motion_scale) ||
-            !r.ReadMotion(p.motion_z) || !r.ReadBool(p.anim_active) || !r.ReadBool(p.anim_loop) ||
-            !r.ReadPod(anim_idx_raw) || !r.ReadPod(p.anim_elapsed_ms) ||
-            !r.ReadPod(anim_frame_count) || anim_frame_count > 1024U) {
+            !r.ReadMotion(p.motion_z) || !r.ReadBool(p.anim_active)) {
             return false;
         }
-        p.anim_index = anim_idx_raw;
-        p.anim_frames.resize(anim_frame_count);
-        for (uint32_t f = 0; f < anim_frame_count; ++f) {
-            if (!r.ReadPod(p.anim_frames[f].graph_slot) ||
-                !r.ReadPod(p.anim_frames[f].duration_ms)) {
+        if (version == 1U) {
+            int32_t legacy_p1 = 0;
+            int32_t legacy_p2 = 0;
+            int32_t legacy_p3 = 0;
+            if (!r.ReadPod(legacy_p1) || !r.ReadPod(legacy_p2) || !r.ReadPod(legacy_p3) ||
+                !r.ReadPod(p.anim_elapsed_ms)) {
                 return false;
+            }
+        } else {
+            uint32_t anim_idx_raw = 0;
+            uint32_t anim_frame_count = 0;
+            if (!r.ReadBool(p.anim_loop) || !r.ReadPod(anim_idx_raw) ||
+                !r.ReadPod(p.anim_elapsed_ms) || !r.ReadPod(anim_frame_count) ||
+                anim_frame_count > 1024U) {
+                return false;
+            }
+            p.anim_index = anim_idx_raw;
+            p.anim_frames.resize(anim_frame_count);
+            for (uint32_t f = 0; f < anim_frame_count; ++f) {
+                if (!r.ReadPod(p.anim_frames[f].graph_slot) ||
+                    !r.ReadPod(p.anim_frames[f].duration_ms)) {
+                    return false;
+                }
             }
         }
     }
@@ -2394,11 +2408,27 @@ bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
             !r.ReadPod(tb.outline_color) || !r.ReadPod(tb.shadow_color) || !r.ReadPod(tb.main_px) ||
             !r.ReadPod(tb.ruby_px) || !r.ReadPod(tb.outline_main_px) ||
             !r.ReadPod(tb.outline_ruby_px) || !r.ReadPod(tb.shadow_dist_px) ||
-            !r.ReadPod(tb.char_space_px) || !r.ReadPod(tb.line_space_px) ||
-            !r.ReadPod(tb.format_line_pitch) || !r.ReadBool(tb.outline_enabled) ||
-            !r.ReadBool(tb.shadow_enabled) || !r.ReadPod(tb.speed) || !r.ReadBool(tb.paused) ||
-            !r.ReadBool(tb.instant_skip) || !r.ReadPod(tb.revealed_progress) ||
-            !r.ReadPod(k_count) || k_count > 4096U) {
+            !r.ReadPod(tb.char_space_px) || !r.ReadPod(tb.line_space_px)) {
+            return false;
+        }
+        if (version >= 3U) {
+            if (!r.ReadPod(tb.format_line_pitch)) {
+                return false;
+            }
+        } else {
+            // Backward compat for v1.0 (WESC v2) saves: clear legacy margin_top=56 hack on
+            // dialogue slots and upgrade smoothly to format_line_pitch=56.
+            if (tb.main_px == 42 && tb.ruby_px == 19 && tb.margin_top == 56) {
+                tb.margin_top = 0;
+                tb.margin_right = 0;
+                tb.format_line_pitch = 56;
+            } else {
+                tb.format_line_pitch = 0;
+            }
+        }
+        if (!r.ReadBool(tb.outline_enabled) || !r.ReadBool(tb.shadow_enabled) ||
+            !r.ReadPod(tb.speed) || !r.ReadBool(tb.paused) || !r.ReadBool(tb.instant_skip) ||
+            !r.ReadPod(tb.revealed_progress) || !r.ReadPod(k_count) || k_count > 4096U) {
             return false;
         }
         tb.kinsoku.reserve(k_count);

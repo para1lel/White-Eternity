@@ -288,17 +288,33 @@ bool FvpVm::IsFastSkipping() const noexcept {
     if (backends_.video != nullptr && backends_.video->MovieState(1) == 0) {
         return false;
     }
+    // Verified in BOTH WhiteEternity.hcb (Base: vol=1867) and AstralAirFinale.hcb (FD: vol=1935):
+    //   G[239]            = Bool(true) when current line is UNREAD (未読), Null when READ (既読)
+    //   G[vol + 16]       = 文本快进模式: 0 = 仅已读, 1 = 全部跳过 (Base G[1883], FD G[1951])
+    //   G[vol + 17]       = in-game SKIP active toggle: 1 = ON       (Base G[1884], FD G[1952])
+    //   G[1904] / G[1970] = Ctrl键快进模式: Bool(true) = 全部跳过, Null = 仅已读
+    const bool is_real_game =
+        program_ != nullptr && program_->volatile_global_count >= kVolatileGlobalCount;
+    const bool line_unread = is_real_game && IsTruthy(GetGlobal(239));
+    const bool skip_all =
+        !is_real_game ||
+        GetGlobalInt(static_cast<uint16_t>(program_->volatile_global_count + 16u)) == 1;
+    const uint16_t ctrl_all_idx =
+        (program_ != nullptr && program_->volatile_global_count == 1935u)
+            ? static_cast<uint16_t>(1970u)
+            : static_cast<uint16_t>((program_ != nullptr ? program_->volatile_global_count : 0u) +
+                                    37u);
+    const bool ctrl_all = !is_real_game || IsTruthy(GetGlobal(ctrl_all_idx));
+
     const bool ctrl_held = backends_.input != nullptr &&
                            (backends_.input->InputGetState() & InputBitMask(InputBit::kCtrl)) != 0u;
-    if (ctrl_held) {
+    if (ctrl_held && (!line_unread || skip_all || ctrl_all)) {
         return true;
     }
-    // Verified in BOTH WhiteEternity.hcb (G[1884] = 1867 + 17) and AstralAirFinale.hcb
-    // (G[1952] = 1935 + 17): in-game SKIP mode toggle lives at volatile_global_count + 17
-    // and is automatically cleared by the HCB script on unread boundary, choice, or menu.
     if (program_ != nullptr) {
         const uint32_t skip_idx = program_->volatile_global_count + 17u;
-        if (skip_idx < globals_.size() && GetGlobalInt(static_cast<uint16_t>(skip_idx)) == 1) {
+        if (skip_idx < globals_.size() && GetGlobalInt(static_cast<uint16_t>(skip_idx)) == 1 &&
+            (!line_unread || skip_all)) {
             return true;
         }
     }
@@ -554,12 +570,10 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
         }
     }
 
-    // 3. Advance render animations. Ctrl (InputBit::kCtrl), active FVP SKIP mode, or one-shot
-    //    ControlPulse negates dt_ms to fast-complete animations (verified at 0x43f6d6 & 0x43f6df).
+    // 3. Advance render animations. Active fast-skip (respecting Ctrl/SKIP read-only rules and
+    //    ControlMask) or one-shot ControlPulse negates dt_ms to fast-complete animations.
     int32_t anim_dt = dt_ms;
-    const bool ctrl_held = backends_.input != nullptr &&
-                           (backends_.input->InputGetState() & InputBitMask(InputBit::kCtrl)) != 0u;
-    if (ctrl_held || fast_skip || control_pulse_pending_) {
+    if (fast_skip || control_pulse_pending_) {
         anim_dt = (dt_ms > 0) ? -dt_ms : (dt_ms < 0 ? dt_ms : -16);
     }
     control_pulse_pending_ = false;

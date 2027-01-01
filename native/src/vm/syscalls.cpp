@@ -777,7 +777,19 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             if (ren != nullptr) ren->TextSuspendChr(AsInt(a[0]), ResolveDisplayString(a[1]));
             return;
         case SyscallOp::kTextTest:
-            t.temp = MakeBool(ren != nullptr && ren->TextTest(AsInt(a[0])));
+            // Verified in WhiteEternity.hcb (0x05c402, 0x05c593, 0x09ca77) & AstralAirFinale.hcb
+            // (0x0728b8, 0x072a49, 0x0ba9dd):
+            //   TextTest(ConstStr) tests & marks the HCB byte offset in save.bin's 1 MiB
+            //   read_bitset, returning Bool(true) if UNREAD (未読) and Null if ALREADY READ (既読).
+            //   (TextPrint receives concatenated G[230] DynStr, so TextTest(G[237]) is the sole
+            //   site that queries & marks dialogue lines read!)
+            //   If called with an integer buffer slot, fall back to renderer typewriter status.
+            if (static_cast<ValueTag>(a[0].tag) == ValueTag::kConstStr) {
+                const bool was_unread = global_save_.MarkTextRead(a[0].payload);
+                t.temp = MakeBool(was_unread);
+            } else {
+                t.temp = MakeBool(ren != nullptr && ren->TextTest(AsInt(a[0])));
+            }
             return;
 
         // ---- Input & Control ----
