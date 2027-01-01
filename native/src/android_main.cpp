@@ -693,20 +693,22 @@ void android_main(android_app* app) {
     while (ctx.running && !app->destroyRequested) {
         const int64_t now_ms = NowMonotonicMs();
         const bool animating =
-            ctx.has_window && ctx.resumed &&
+            !exited_by_game && ctx.has_window && ctx.resumed &&
             (mode == we::RenderMode::kActiveAnimating || rt.wake_requested.exchange(false) ||
              rt.engine.Scene().NeedsRedraw() || rt.engine.Input().HasPendingInput() ||
              rt.engine.NeedsImmediateTick());
 
         int timeout_ms = -1;
-        if (animating) {
-            timeout_ms = 0;
-        } else if (ctx.has_window && ctx.resumed) {
-            const int32_t gesture_ms = rt.engine.Input().NextWakeupMs(now_ms);
-            if (gesture_ms >= 0) {
-                timeout_ms = std::min(gesture_ms, kIdleVmTimerPollMs);
-            } else if (rt.engine.IsGameLoaded()) {
-                timeout_ms = kIdleVmTimerPollMs;
+        if (!exited_by_game) {
+            if (animating) {
+                timeout_ms = 0;
+            } else if (ctx.has_window && ctx.resumed) {
+                const int32_t gesture_ms = rt.engine.Input().NextWakeupMs(now_ms);
+                if (gesture_ms >= 0) {
+                    timeout_ms = std::min(gesture_ms, kIdleVmTimerPollMs);
+                } else if (rt.engine.IsGameLoaded()) {
+                    timeout_ms = kIdleVmTimerPollMs;
+                }
             }
         }
 
@@ -724,7 +726,7 @@ void android_main(android_app* app) {
             timeout_ms = 0;
         }
 
-        if (!ctx.running || !ctx.has_window || !ctx.resumed) {
+        if (!ctx.running || exited_by_game || !ctx.has_window || !ctx.resumed) {
             continue;
         }
 
@@ -738,13 +740,18 @@ void android_main(android_app* app) {
         mode = rt.engine.Tick(dt_ms);
         rt.engine.Input().EndFrame();
 
-        if (rt.engine.HasExitRequested()) {
+        if (!exited_by_game && rt.engine.HasExitRequested()) {
             exited_by_game = true;
-            __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                                "Game requested clean exit; flushing saves and finishing activity");
+            if (rt.engine.Vm() != nullptr) {
+                (void)rt.engine.Vm()->FlushGlobalSave();
+            }
+            rt.oboe_driver.Pause();
+            rt.engine.Video().MovieStop();
+            __android_log_print(
+                ANDROID_LOG_INFO, kLogTag,
+                "Game requested clean exit; waiting for Activity lifecycle teardown");
             GameActivity_finish(app->activity);
-            ctx.running = false;
-            break;
+            continue;
         }
 
         bool video_updated = false;
