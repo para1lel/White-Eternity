@@ -394,6 +394,47 @@ void ProcessGameActivityInputs(android_app* app) {
                 break;
         }
     }
+    for (uint64_t i = 0; i < ib->keyEventsCount; ++i) {
+        const GameActivityKeyEvent& kev = ib->keyEvents[i];
+        if (kev.action == AKEY_EVENT_ACTION_DOWN && kev.repeatCount == 0) {
+            switch (kev.keyCode) {
+                case AKEYCODE_BACK:
+                case AKEYCODE_ESCAPE:
+                    rt.engine.Input().OnBackPressed();
+                    rt.wake_requested.store(true);
+                    break;
+                case AKEYCODE_ENTER:
+                case AKEYCODE_DPAD_CENTER:
+                    rt.engine.Input().InjectPulse(we::InputBit::kReturn);
+                    rt.wake_requested.store(true);
+                    break;
+                case AKEYCODE_SPACE:
+                    rt.engine.Input().InjectPulse(we::InputBit::kSpace);
+                    rt.wake_requested.store(true);
+                    break;
+                case AKEYCODE_DPAD_UP:
+                    rt.engine.Input().InjectPulse(we::InputBit::kUp);
+                    rt.wake_requested.store(true);
+                    break;
+                case AKEYCODE_DPAD_DOWN:
+                    rt.engine.Input().InjectPulse(we::InputBit::kDown);
+                    rt.wake_requested.store(true);
+                    break;
+                case AKEYCODE_CTRL_LEFT:
+                case AKEYCODE_CTRL_RIGHT:
+                    rt.engine.Input().SetHold(we::InputBit::kCtrl, true);
+                    rt.wake_requested.store(true);
+                    break;
+                default:
+                    break;
+            }
+        } else if (kev.action == AKEY_EVENT_ACTION_UP) {
+            if (kev.keyCode == AKEYCODE_CTRL_LEFT || kev.keyCode == AKEYCODE_CTRL_RIGHT) {
+                rt.engine.Input().SetHold(we::InputBit::kCtrl, false);
+                rt.wake_requested.store(true);
+            }
+        }
+    }
     android_app_clear_motion_events(ib);
     android_app_clear_key_events(ib);
 }

@@ -320,6 +320,23 @@ TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
             EXPECT_GT(pg.x, kb->margin_left);
         }
     }
+
+    // Option preview box check (390x80, no ruby): 2 wrapped lines must fit cleanly inside 80px
+    tr.TextBuff(2, 390, 80);
+    tr.TextSize(2, 24, 12);
+    tr.TextSpace(2, 0, 5);
+    tr.TextSpeed(2, 0);
+    tr.TextPrint(2, "能在柔软的雪上，随兴走到哪儿都好。");
+    const TextBuffer* opt_tb = tr.GetBuffer(2);
+    ASSERT_NE(opt_tb, nullptr);
+    int32_t opt_min_y = 1000;
+    int32_t opt_max_y = 0;
+    for (const auto& pg : opt_tb->layout) {
+        opt_min_y = std::min(opt_min_y, pg.y);
+        opt_max_y = std::max(opt_max_y, pg.y);
+    }
+    EXPECT_GT(opt_max_y, opt_min_y);  // Wrapped to 2 lines
+    EXPECT_LT(opt_max_y, 75);         // Both lines fit well inside 80px height!
 }
 
 TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
@@ -487,6 +504,33 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     scene.TickAnimations(-1);
     EXPECT_EQ(scene.GetPrimitive(11)->scale_x_1000, 2000);
     EXPECT_EQ(scene.GetPrimitive(11)->scale_y_1000, 1500);
+
+    // 3D Z-projected 4K CG (yuki_e03a6): wh=3840x2160, xy=(0,0), op=(1920,1080), z=2000
+    // -> z_scale=0.5, cmd.xy + cmd.op == (960, 540), projecting to exact [0..1920] x [0..1080]!
+    scene.V3DSet(0, 0, 0);
+    scene.PrimSetNull(0);
+    scene.PrimSetTile(300, 10, 0, 0, 3840, 2160);
+    scene.PrimSetOP(300, 1920, 1080);
+    scene.PrimSetZ(300, 2000);
+    scene.PrimGroupIn(300, 0);
+    const auto zlist = scene.BuildDrawList();
+    ASSERT_EQ(zlist.size(), 1U);
+    EXPECT_FLOAT_EQ(zlist[0].scale_x, 0.5F);
+    EXPECT_FLOAT_EQ(zlist[0].scale_y, 0.5F);
+    EXPECT_FLOAT_EQ(zlist[0].x + zlist[0].ox, 960.0F);
+    EXPECT_FLOAT_EQ(zlist[0].y + zlist[0].oy, 540.0F);
+    // Corners of the projected quad: (cmd.x + cmd.ox) + (a_pos*wh - cmd.op)*scale
+    const float left_x = (zlist[0].x + zlist[0].ox) + (0.0F - zlist[0].ox) * zlist[0].scale_x;
+    const float right_x = (zlist[0].x + zlist[0].ox) + (3840.0F - zlist[0].ox) * zlist[0].scale_x;
+    const float top_y = (zlist[0].y + zlist[0].oy) + (0.0F - zlist[0].oy) * zlist[0].scale_y;
+    const float bottom_y = (zlist[0].y + zlist[0].oy) + (2160.0F - zlist[0].oy) * zlist[0].scale_y;
+    EXPECT_FLOAT_EQ(left_x, 0.0F);
+    EXPECT_FLOAT_EQ(right_x, 1920.0F);
+    EXPECT_FLOAT_EQ(top_y, 0.0F);
+    EXPECT_FLOAT_EQ(bottom_y, 1080.0F);
+    // Hit test covers [0..1920] x [0..1080]
+    EXPECT_TRUE(scene.PrimHit(300, false, 10, 10));
+    EXPECT_TRUE(scene.PrimHit(300, false, 1910, 1070));
 }
 
 }  // namespace

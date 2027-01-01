@@ -100,7 +100,7 @@ void main() {
 }
 )";
 
-// Shader 4: Instanced Snow particle layer (1 draw call for all flakes)
+// Shader 4: Instanced Snow particle layer (1 draw call for all flakes, horizontal strip UV slice)
 constexpr const char* kSnowVertexShader = R"(#version 300 es
 precision highp float;
 layout(location = 0) in vec2 a_pos;
@@ -109,6 +109,7 @@ layout(location = 2) in vec4 a_inst;  // x, y, size, alpha
 
 uniform vec2 u_virtual;
 uniform float u_layer_alpha;
+uniform float u_num_frames;
 out vec2 v_uv;
 out float v_alpha;
 
@@ -116,7 +117,9 @@ void main() {
     vec2 world = a_inst.xy + (a_pos - 0.5) * a_inst.z;
     vec2 ndc = vec2(world.x / u_virtual.x * 2.0 - 1.0, 1.0 - world.y / u_virtual.y * 2.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
-    v_uv = a_uv;
+    float frames = max(u_num_frames, 1.0);
+    float variant = mod(float(gl_InstanceID), frames);
+    v_uv = vec2((variant + a_uv.x) / frames, a_uv.y);
     v_alpha = a_inst.w * u_layer_alpha;
 }
 )";
@@ -479,10 +482,16 @@ void GlesRenderer::DrawTexturedQuad(uint32_t prog, uint32_t tex_id, bool is_exte
     glBindVertexArray(0);
 }
 
-void GlesRenderer::DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex) {
+void GlesRenderer::DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex, uint32_t flake_w,
+                                 uint32_t flake_h) {
     if (!layer.active || layer.particles.empty() || layer.layer_alpha <= 0.001F) {
         return;
     }
+    const int32_t num_frames =
+        (layer.params.p6 > 1)
+            ? layer.params.p6
+            : std::max<int32_t>(1, static_cast<int32_t>(flake_w) /
+                                       std::max<int32_t>(1, static_cast<int32_t>(flake_h)));
     std::vector<float> inst_data;
     inst_data.reserve(layer.particles.size() * 4U);
     for (const auto& pt : layer.particles) {
@@ -507,6 +516,7 @@ void GlesRenderer::DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex
     glUniform2f(glGetUniformLocation(prog_snow_, "u_virtual"), static_cast<float>(kVirtualWidth),
                 static_cast<float>(kVirtualHeight));
     glUniform1f(glGetUniformLocation(prog_snow_, "u_layer_alpha"), layer.layer_alpha);
+    glUniform1f(glGetUniformLocation(prog_snow_, "u_num_frames"), static_cast<float>(num_frames));
     glUniform1i(glGetUniformLocation(prog_snow_, "u_tex"), 0);
 
     glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(layer.particles.size()));
@@ -591,13 +601,17 @@ void GlesRenderer::DrawSceneCommands(SceneState& scene, uint32_t external_video_
                     : 0U;
             const auto& layer = scene.SnowLayer(sidx);
             uint32_t flake_tex = white_tex_;
+            uint32_t flake_w = 1;
+            uint32_t flake_h = 1;
             const int32_t gslot = (layer.params.p3 > 0) ? layer.params.p3 : layer.params.graph_slot;
             if (const GraphSlot* gs = scene.GetGraphSlot(gslot)) {
                 if (gs->image) {
                     flake_tex = GetOrUploadImage(gs->canonical_key + "#0", *gs->image);
+                    flake_w = gs->image->width;
+                    flake_h = gs->image->height;
                 }
             }
-            DrawSnowLayer(layer, flake_tex);
+            DrawSnowLayer(layer, flake_tex, flake_w, flake_h);
         }
     }
 }

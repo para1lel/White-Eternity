@@ -707,18 +707,16 @@ bool SceneState::HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float pa
         return false;
     }
 
+    const float sx_raw = static_cast<float>(p.scale_x_1000) / 1000.0F;
+    const float sy_raw = static_cast<float>(p.scale_y_1000) / 1000.0F;
     float z_scale = 1.0F;
-    float cam_dx = 0.0F;
-    float cam_dy = 0.0F;
     if (p.z > 0) {
         const float z_depth = static_cast<float>(p.z) - camera_.z;
         z_scale = (z_depth > 50.0F) ? (1000.0F / z_depth) : 1.0F;
-        cam_dx = -camera_.x * z_scale;
-        cam_dy = -camera_.y * z_scale;
     }
 
-    const float world_x = parent_x + static_cast<float>(p.x) + cam_dx;
-    const float world_y = parent_y + static_cast<float>(p.y) + cam_dy;
+    const float world_x = parent_x + static_cast<float>(p.x);
+    const float world_y = parent_y + static_cast<float>(p.y);
 
     if (p.kind != PrimKind::kGroup && p.kind != PrimKind::kSnow) {
         float base_x = world_x;
@@ -738,7 +736,7 @@ bool SceneState::HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float pa
                     const auto img_oy = static_cast<float>(gs->image->offset_y);
                     base_x += img_ox;
                     base_y += img_oy;
-                    if (p.ox != 0 || p.oy != 0) {
+                    if (p.z > 0 || p.ox != 0 || p.oy != 0) {
                         ox -= img_ox;
                         oy -= img_oy;
                     }
@@ -753,7 +751,7 @@ bool SceneState::HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float pa
                     const auto img_oy = static_cast<float>(ps->current_image->offset_y);
                     base_x += img_ox;
                     base_y += img_oy;
-                    if (p.ox != 0 || p.oy != 0) {
+                    if (p.z > 0 || p.ox != 0 || p.oy != 0) {
                         ox -= img_ox;
                         oy -= img_oy;
                     }
@@ -773,8 +771,13 @@ bool SceneState::HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float pa
             }
         }
 
-        const float scale_x = (static_cast<float>(p.scale_x_1000) / 1000.0F) * z_scale;
-        const float scale_y = (static_cast<float>(p.scale_y_1000) / 1000.0F) * z_scale;
+        if (p.z > 0) {
+            base_x = 960.0F + (world_x * sx_raw - camera_.x) * z_scale - ox;
+            base_y = 540.0F + (world_y * sy_raw - camera_.y) * z_scale - oy;
+        }
+
+        const float scale_x = sx_raw * z_scale;
+        const float scale_y = sy_raw * z_scale;
         if (w > 0.0F && h > 0.0F && std::abs(scale_x) >= 1e-4F && std::abs(scale_y) >= 1e-4F) {
             float dx = static_cast<float>(curs_x) - (base_x + ox);
             float dy = static_cast<float>(curs_y) - (base_y + oy);
@@ -1305,20 +1308,20 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
         return;
     }
 
-    // Apply Virtual 3D camera perspective for primitives with Z > 0 (Z == 1000 is exact 1.0x plane;
-    // Z == 0 is 2D screen-space with 1.0x scale and zero camera parallax).
+    // Virtual 3D perspective (WhiteEternity_FHD.exe 0x42b228..0x42b381):
+    // When p.z == 0, 2D screen-space (z_scale = 1.0, op added back by shader).
+    // When p.z > 0, Z == 1000 is the 1.0x plane projected around screen center (960, 540),
+    // so cmd.xy + cmd.op lands at (960 + ((parent_x + p.x)*sx - cam_x)*z_scale, 540 + ...).
+    const float sx_raw = static_cast<float>(p.scale_x_1000) / 1000.0F;
+    const float sy_raw = static_cast<float>(p.scale_y_1000) / 1000.0F;
     float z_scale = 1.0F;
-    float cam_dx = 0.0F;
-    float cam_dy = 0.0F;
     if (p.z > 0) {
         const float z_depth = static_cast<float>(p.z) - camera_.z;
         z_scale = (z_depth > 50.0F) ? (1000.0F / z_depth) : 1.0F;
-        cam_dx = -camera_.x * z_scale;
-        cam_dy = -camera_.y * z_scale;
     }
 
-    const float world_x = parent_x + static_cast<float>(p.x) + cam_dx;
-    const float world_y = parent_y + static_cast<float>(p.y) + cam_dy;
+    const float world_x = parent_x + static_cast<float>(p.x);
+    const float world_y = parent_y + static_cast<float>(p.y);
 
     if (p.kind != PrimKind::kGroup) {
         RenderCommand cmd{};
@@ -1332,16 +1335,24 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
         cmd.ox = static_cast<float>(p.ox);
         cmd.oy = static_cast<float>(p.oy);
         cmd.rot_deg = static_cast<float>(p.rot_deg10) / 10.0F;
-        cmd.scale_x = (static_cast<float>(p.scale_x_1000) / 1000.0F) * z_scale;
-        cmd.scale_y = (static_cast<float>(p.scale_y_1000) / 1000.0F) * z_scale;
+        cmd.scale_x = sx_raw * z_scale;
+        cmd.scale_y = sy_raw * z_scale;
         cmd.alpha = eff_alpha;
         cmd.blend = p.blend;
+
+        auto finalize_z_projection = [&]() {
+            if (p.z > 0) {
+                cmd.x = 960.0F + (world_x * sx_raw - camera_.x) * z_scale - cmd.ox;
+                cmd.y = 540.0F + (world_y * sy_raw - camera_.y) * z_scale - cmd.oy;
+            }
+        };
 
         if (p.kind == PrimKind::kSprite) {
             if (p.slot_id == kMovieSpriteSlot) {
                 cmd.is_movie_slot = true;
                 cmd.w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(kVirtualWidth);
                 cmd.h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(kVirtualHeight);
+                finalize_z_projection();
                 out.push_back(std::move(cmd));
             } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
                 if (gs->image && !gs->image->Empty()) {
@@ -1349,7 +1360,7 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                     const auto img_oy = static_cast<float>(gs->image->offset_y);
                     cmd.x += img_ox;
                     cmd.y += img_oy;
-                    if (p.ox != 0 || p.oy != 0) {
+                    if (p.z > 0 || p.ox != 0 || p.oy != 0) {
                         cmd.ox -= img_ox;
                         cmd.oy -= img_oy;
                     }
@@ -1362,6 +1373,7 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                     cmd.tint_b = static_cast<float>(gs->b) / 100.0F;
                     cmd.asset_key = gs->canonical_key;
                     cmd.image = gs->image;
+                    finalize_z_projection();
                     out.push_back(std::move(cmd));
                 }
             }
@@ -1372,7 +1384,7 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                     const auto img_oy = static_cast<float>(ps->current_image->offset_y);
                     cmd.x += img_ox;
                     cmd.y += img_oy;
-                    if (p.ox != 0 || p.oy != 0) {
+                    if (p.z > 0 || p.ox != 0 || p.oy != 0) {
                         cmd.ox -= img_ox;
                         cmd.oy -= img_oy;
                     }
@@ -1393,6 +1405,7 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                                                          static_cast<float>(ps->motion_duration_ms),
                                                      0.0F, 1.0F);
                     }
+                    finalize_z_projection();
                     out.push_back(std::move(cmd));
                 }
             }
@@ -1402,11 +1415,13 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
             if (auto it = palette_.find(p.slot_id); it != palette_.end()) {
                 cmd.tile_color = it->second;
             }
+            finalize_z_projection();
             out.push_back(std::move(cmd));
         } else if (p.kind == PrimKind::kText) {
             if (const TextBuffer* tb = text_.GetBuffer(p.slot_id)) {
                 cmd.w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(tb->width);
                 cmd.h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(tb->height);
+                finalize_z_projection();
                 out.push_back(std::move(cmd));
             }
         } else if (p.kind == PrimKind::kSnow) {

@@ -115,7 +115,8 @@ class GlesRenderer {
                           float w, float h, float u0, float v0, float u1, float v1, float ox,
                           float oy, float rot_deg, float sx, float sy, float r, float g, float b,
                           float a, BlendMode blend, const float* st_matrix = nullptr);
-    void DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex);
+    void DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex, uint32_t flake_w,
+                       uint32_t flake_h);
     void BlitTextureToScreen(uint32_t tex_id);
 };
 

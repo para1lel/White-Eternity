@@ -624,9 +624,11 @@ void TextRenderer::RebuildLayout(TextBuffer& buf) {
     buf.layout.clear();
     const auto tokens = ParseRichText(buf.raw_utf8);
 
+    const bool has_ruby = std::ranges::any_of(
+        tokens, [](const RichTextToken& tok) { return tok.kind == RichTextToken::Kind::kRuby; });
     const int32_t max_x = (buf.width > 0) ? (buf.width - buf.margin_right) : 1800;
-    const int32_t ruby_band = buf.ruby_px > 0 ? (buf.ruby_px + 2) : 0;
-    const int32_t line_advance = buf.main_px + ruby_band + buf.line_space_px;
+    const int32_t ruby_band = (has_ruby && buf.ruby_px > 0) ? (buf.ruby_px + 2) : 0;
+    const int32_t line_advance = buf.main_px + std::max(ruby_band, buf.line_space_px);
 
     int32_t pen_x = buf.margin_left;
     int32_t baseline_y = buf.margin_top + ruby_band + buf.main_px;
