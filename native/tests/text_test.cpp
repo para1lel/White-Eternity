@@ -64,6 +64,35 @@ TEST(TextDecoderTest, LoadsRealSnowRemapAndL10nOverrides) {
     EXPECT_EQ(dec.DecodeDisplayText(prologue_cp932), "序章");
 }
 
+TEST(TextDecoderTest, LoadsRealFdSnowRemapAndL10nOverrides) {
+    const std::string snow_path = FindRepoTablePath("snow_fd_sjis_to_chs.json");
+    const std::string l10n_path = FindRepoTablePath("l10n_fd_strings.json");
+    ASSERT_FALSE(snow_path.empty()) << "snow_fd_sjis_to_chs.json not found";
+    ASSERT_FALSE(l10n_path.empty()) << "l10n_fd_strings.json not found";
+
+    TextDecoder dec;
+    ASSERT_EQ(dec.LoadSnowRemapFile(snow_path), StatusCode::kOk);
+    EXPECT_EQ(dec.SnowMapSize(), 935u);
+
+    ASSERT_EQ(dec.LoadL10nOverridesFile(l10n_path), StatusCode::kOk);
+    EXPECT_GE(dec.L10nOverrideCount(), 100u);
+
+    // 1. FD carrier-glyph remapping: "駅"(0x89 0x77) -> "违" in snow_fd.ttf ("久駅了" -> "久违了")
+    EXPECT_EQ(dec.DecodeDisplayText("\x8b\x76\x89\x77\x97\xb9"), "久违了");
+
+    // 2. "新市街・駅前のロータリー" MUST use l10n_fd_strings.json BEFORE snow_fd remap
+    //    so '駅' does NOT become "违前"!
+    const std::string station_cp932 =
+        "\x90\x56\x8e\x73\x8a\x58\x81\x45\x89\x77\x91\x4f\x82\xcc\x83\x8d\x81\x5b\x83\x5e\x83\x8a"
+        "\x81\x5b";
+    EXPECT_EQ(dec.DecodeDisplayText(station_cp932), "新市区・车站前广场");
+
+    // 3. FD-only location & speaker name overrides
+    EXPECT_EQ(dec.DecodeDisplayText("\x81\x40\x82\xe4\x82\xab\x82\xe4\x82\xab\x81\x40"),
+              "\xe3\x80\x80雪雪\xe3\x80\x80");
+    EXPECT_EQ(dec.DecodeDisplayText("\x96\x50\x93\x87\x82\xcc\x93\xb9"), "凤岛的道路");
+}
+
 TEST(TextDecoderTest, TokenizesNewlinesRubyControlAndGaiji) {
     TextDecoder dec;
     dec.RegisterGaiji("怒", 39, "graph/gaiji_ikari");

@@ -336,6 +336,8 @@ class SceneState final : public IRenderBackend {
     void LipSync(int32_t p0, int32_t p1) override;
 
     [[nodiscard]] SaveThumbnail CaptureThumbnail(uint32_t w, uint32_t h) override;
+    [[nodiscard]] std::vector<uint8_t> SerializeSceneState() const override;
+    bool RestoreSceneState(std::span<const uint8_t> blob) override;
     void CursorChange(int32_t cursor_id) override;
     void CursorMove(int32_t x, int32_t y, int32_t mode) override;
     void CursorShow(bool show) override;
@@ -378,7 +380,6 @@ class SceneState final : public IRenderBackend {
     [[nodiscard]] static float ApplyEase(float t, int32_t ease) noexcept;
     static bool StepChannel(MotionChannel& ch, int32_t dt_ms, float& out_a, float& out_b);
     void InitSnowParticles(SnowLayerState& layer);
-    void SyncPartsToGraphSlot(const PartsSlot& ps);
 };
 
 }  // namespace we

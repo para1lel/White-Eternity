@@ -20,12 +20,26 @@ android {
     namespace = "com.whiteeternity.assets.graphics"
     compileSdk = 35
 
+    flavorDimensions += "edition"
+
     defaultConfig {
-        applicationId = "com.whiteeternity.assets.graphics"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+    }
+
+    productFlavors {
+        create("base") {
+            dimension = "edition"
+            applicationId = "com.whiteeternity.assets.graphics"
+            resValue("string", "asset_pack_graphics_label", "白色永恒 图像与视频资源包")
+        }
+        create("fd") {
+            dimension = "edition"
+            applicationId = "com.whiteeternity.fd.assets.graphics"
+            resValue("string", "asset_pack_graphics_label", "白色永恒 Finale 图像与视频资源包")
+        }
     }
 
     signingConfigs {
@@ -65,8 +79,14 @@ android {
     }
 
     sourceSets {
-        getByName("main") {
+        getByName("base") {
             val stagedDir = rootProject.file("build_assets/graphics")
+            if (stagedDir.isDirectory) {
+                assets.srcDir(stagedDir)
+            }
+        }
+        getByName("fd") {
+            val stagedDir = rootProject.file("build_assets_fd/graphics")
             if (stagedDir.isDirectory) {
                 assets.srcDir(stagedDir)
             }

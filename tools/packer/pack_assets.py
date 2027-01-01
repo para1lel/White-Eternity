@@ -33,6 +33,20 @@ from wepk_format import (
     write_wepk,
 )
 
+# Edition defaults (Base remains default for 100% backward compatibility)
+EDITION_DEFAULTS: dict[str, dict[str, Path | str]] = {
+    "base": {
+        "src": Path("/home/dwchen/下载/White-Eternity/本体"),
+        "out": Path("/home/dwchen/文档/White-Eternity/build_assets"),
+        "hcb": "WhiteEternity.hcb",
+    },
+    "fd": {
+        "src": Path("/home/dwchen/下载/White-Eternity/FD"),
+        "out": Path("/home/dwchen/文档/White-Eternity/build_assets_fd"),
+        "hcb": "AstralAirFinale.hcb",
+    },
+}
+
 # Hard budget ceilings (strictly below BOTH 2.00 GB decimal AND 2.00 GiB binary)
 MAX_COMPANION_APK_BYTES = int(1.88 * 1024 * 1024 * 1024)  # 2,018,634,629 B
 AUDIO_FALLBACK_TRIGGER_BYTES = int(1.85 * 1024 * 1024 * 1024)  # 1,986,422,374 B
@@ -419,8 +433,10 @@ def build_graphics_packs(src_dir: Path, out_dir: Path, cache_root: Path, workers
     print("=== Building graphics_cg.pak (full 4K 3840x2160 CGs WebP q92 sharp_yuv) ===", flush=True)
     cg_cache = cache_root / "graphics_cg"
     cg_tasks: list[tuple] = []
-    for prefix in ["graph_sd", "graph_vis", "graph_vis2", "graph_vis3"]:
+    for prefix in ["graph_sd", "graph_vis", "graph_vis2", "graph_vis3", "graph_vis4"]:
         bpath = src_dir / f"{prefix}.bin"
+        if not bpath.exists():
+            continue
         for raw_name, doff, dsz in read_fvp_bin_index(bpath):
             ckey = cp932_canonical_key(prefix, raw_name)
             cpath = cache_path_for(cg_cache, "cg_q92_v1", ckey)
@@ -480,11 +496,13 @@ def build_videos(src_dir: Path, out_dir: Path) -> list[dict]:
     print("=== Transcoding videos (H.264 High@L4.1 1080p MP4 +faststart) ===", flush=True)
     g_out = out_dir / "graphics"
     g_out.mkdir(parents=True, exist_ok=True)
-    jobs = [
-        (src_dir / "movie" / "01.wmv", g_out / "movie_01.mp4", True),
-        (src_dir / "movie" / "02.wmv", g_out / "movie_02.mp4", True),
-        (src_dir / "meffect" / "001.wmv", g_out / "meffect_001.mp4", False),
-    ]
+    jobs: list[tuple[Path, Path, bool]] = []
+    for sub, has_audio in (("movie", True), ("meffect", False)):
+        sub_dir = src_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for wmv in sorted(sub_dir.glob("*.wmv")):
+            jobs.append((wmv, g_out / f"{sub}_{wmv.stem}.mp4", has_audio))
     return [_transcode_video_one(src, dst, has_audio) for src, dst, has_audio in jobs]
 
 
@@ -492,40 +510,46 @@ def build_audio_packs(src_dir: Path, out_dir: Path, cache_root: Path, workers: i
     a_out = out_dir / "audio"
     a_out.mkdir(parents=True, exist_ok=True)
 
-    print("=== Building audio_voice.pak (35,538 clips, Opus 40k mono audio) ===", flush=True)
     voice_cache = cache_root / "audio_voice"
     voice_tasks: list[tuple] = []
     for prefix in ["voice", "voice_sv"]:
         bpath = src_dir / f"{prefix}.bin"
+        if not bpath.exists():
+            continue
         for raw_name, doff, dsz in read_fvp_bin_index(bpath):
             ckey = cp932_canonical_key(prefix, raw_name)
             cpath = cache_path_for(voice_cache, "voice_opus40k_v1", ckey)
             voice_tasks.append((ckey, str(bpath), doff, dsz, str(cpath), "ogg", 40000, False))
+    print(f"=== Building audio_voice.pak ({len(voice_tasks):,} clips, Opus 40k mono audio) ===", flush=True)
     voice_items = run_pool("audio_voice", _encode_audio_worker, voice_tasks, workers)
     voice_info = write_wepk(a_out / "audio_voice.pak", WepkDomain.VOICE, voice_items)
 
-    print("=== Building audio_se.pak (443 WAVs -> Opus 96k stereo) ===", flush=True)
     se_cache = cache_root / "audio_se"
     se_tasks: list[tuple] = []
     for prefix, loop_def in [("se", False), ("se_env", True), ("se_sys", False)]:
         bpath = src_dir / f"{prefix}.bin"
+        if not bpath.exists():
+            continue
         for raw_name, doff, dsz in read_fvp_bin_index(bpath):
             ckey = cp932_canonical_key(prefix, raw_name)
             cpath = cache_path_for(se_cache, "se_opus96k_v1", ckey)
             se_tasks.append((ckey, str(bpath), doff, dsz, str(cpath), "wav", 96000, loop_def))
+    print(f"=== Building audio_se.pak ({len(se_tasks):,} WAVs -> Opus 96k stereo) ===", flush=True)
     se_items = run_pool("audio_se", _encode_audio_worker, se_tasks, workers)
     se_info = write_wepk(a_out / "audio_se.pak", WepkDomain.SE, se_items)
 
     def _build_bgm(bitrate: int) -> dict:
-        print(f"=== Building audio_bgm.pak (115 tracks, Opus {bitrate // 1000}k stereo) ===", flush=True)
         bgm_cache = cache_root / f"audio_bgm_{bitrate // 1000}k"
         bgm_tasks: list[tuple] = []
         for prefix in ["bgm", "bgm2"]:
             bpath = src_dir / f"{prefix}.bin"
+            if not bpath.exists():
+                continue
             for raw_name, doff, dsz in read_fvp_bin_index(bpath):
                 ckey = cp932_canonical_key(prefix, raw_name)
                 cpath = cache_path_for(bgm_cache, f"bgm_opus{bitrate // 1000}k_v1", ckey)
                 bgm_tasks.append((ckey, str(bpath), doff, dsz, str(cpath), "ogg", bitrate, True))
+        print(f"=== Building audio_bgm.pak ({len(bgm_tasks):,} tracks, Opus {bitrate // 1000}k stereo) ===", flush=True)
         bgm_items = run_pool(f"audio_bgm_{bitrate // 1000}k", _encode_audio_worker, bgm_tasks, workers)
         info = write_wepk(a_out / "audio_bgm.pak", WepkDomain.BGM, bgm_items)
         info["bgm_bitrate_bps"] = bitrate
@@ -546,24 +570,29 @@ def build_audio_packs(src_dir: Path, out_dir: Path, cache_root: Path, workers: i
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Transcode & pack White Eternity FHD assets into WEPK v1")
-    ap.add_argument("--src", type=Path, default=Path("/home/dwchen/下载/White-Eternity/本体"))
-    ap.add_argument("--out", type=Path, default=Path("/home/dwchen/文档/White-Eternity/build_assets"))
+    ap.add_argument("--edition", choices=["base", "fd"], default="base")
+    ap.add_argument("--src", "--source", dest="src", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--only", choices=["all", "graphics", "video", "audio"], default="all")
     args = ap.parse_args()
 
+    defaults = EDITION_DEFAULTS[args.edition]
+    src_dir = args.src if args.src is not None else Path(defaults["src"])
+    out_dir = args.out if args.out is not None else Path(defaults["out"])
+
     t_start = time.monotonic()
-    cache_root = args.out / "cache"
+    cache_root = out_dir / "cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     load_native_lib()
 
-    manifest: dict = {"source": str(args.src), "graphics": [], "videos": [], "audio": []}
+    manifest: dict = {"edition": args.edition, "source": str(src_dir), "graphics": [], "videos": [], "audio": []}
     if args.only in ("all", "graphics"):
-        manifest["graphics"] = build_graphics_packs(args.src, args.out, cache_root, args.workers)
+        manifest["graphics"] = build_graphics_packs(src_dir, out_dir, cache_root, args.workers)
     if args.only in ("all", "video"):
-        manifest["videos"] = build_videos(args.src, args.out)
+        manifest["videos"] = build_videos(src_dir, out_dir)
     if args.only in ("all", "audio"):
-        manifest["audio"] = build_audio_packs(args.src, args.out, cache_root, args.workers)
+        manifest["audio"] = build_audio_packs(src_dir, out_dir, cache_root, args.workers)
 
     if args.only == "all":
         g_bytes = sum(x["bytes"] for x in manifest["graphics"]) + sum(x["bytes"] for x in manifest["videos"])
@@ -578,7 +607,7 @@ def main() -> int:
             "combined_gib": round(tot_bytes / (1024**3), 4),
             "elapsed_sec": round(time.monotonic() - t_start, 1),
         }
-        mpath = args.out / "manifest.json"
+        mpath = out_dir / "manifest.json"
         mpath.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
         print("\n=== PACKING SUMMARY ===", flush=True)

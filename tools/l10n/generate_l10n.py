@@ -9,6 +9,7 @@ and outputs:
   2. Before-vs-after contact sheets -> `PREVIEW_DIR` for visual QA.
 """
 
+import argparse
 import json
 import os
 import struct
@@ -16,10 +17,24 @@ import zlib
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-GAME_DIR = Path("/home/dwchen/下载/White-Eternity/本体")
-OUT_DIR = Path("/home/dwchen/文档/White-Eternity/build_assets/l10n_overrides")
-L10N_DIR = Path("/home/dwchen/.gemini/antigravity/brain/5e28965e-775f-42df-afcb-131669bfc7bd/scratch/l10n")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_L10N_DIR = Path(__file__).resolve().parent
 PREVIEW_DIR = Path("/home/dwchen/.gemini/antigravity/brain/89ae121a-d0f0-480e-b013-2f1e0b6e59ed")
+
+EDITION_CONFIG = {
+    "base": {
+        "game_dir": Path("/home/dwchen/下载/White-Eternity/本体"),
+        "out_dir": REPO_ROOT / "build_assets/l10n_overrides",
+        "strings_file": TOOLS_L10N_DIR / "l10n_strings.json",
+        "preview_prefix": "preview_",
+    },
+    "fd": {
+        "game_dir": Path("/home/dwchen/下载/White-Eternity/FD"),
+        "out_dir": REPO_ROOT / "build_assets_fd/l10n_overrides",
+        "strings_file": TOOLS_L10N_DIR / "l10n_fd_strings.json",
+        "preview_prefix": "preview_fd_",
+    },
+}
 
 FONT_DIR = Path(
     os.environ.get(
@@ -333,8 +348,17 @@ OPT_TOOLTIPS: dict[str, tuple[str, list[tuple[str, str]]]] = {
 }
 
 
-def render_opt_tooltip(name: str, w: int, h: int) -> Image.Image:
-    title, items = OPT_TOOLTIPS[name]
+FD_OPT_036: tuple[str, list[tuple[str, str]]] = (
+    "选中角色的语音预设",
+    [
+        ("·主声道", "：若所选角色有预设，使用主声道语音。"),
+        ("·副声道", "：若所选角色有预设，使用副声道语音（Special Voice）。"),
+    ],
+)
+
+
+def render_opt_tooltip(name: str, w: int, h: int, edition: str = "base") -> Image.Image:
+    title, items = FD_OPT_036 if (edition == "fd" and name == "opt_036") else OPT_TOOLTIPS[name]
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     n_lines = 1 + len(items)
     # Match original compact vertical spacing (approx 27-28px/line)
@@ -359,13 +383,13 @@ def render_opt_tooltip(name: str, w: int, h: int) -> Image.Image:
 # ==============================================================================
 # 2. SETTINGS SHEETS (opt_sheet1, opt_sheet2) & SPRITE SHEET (opt_parts)
 # ==============================================================================
-def render_opt_sheet1(orig_s1: Image.Image, orig_s2: Image.Image) -> Image.Image:
+def render_opt_sheet1(orig_s1: Image.Image, orig_s2: Image.Image, edition: str = "base") -> Image.Image:
     img = orig_s1.copy()
 
     # 1) Top white header bar (y=70..109) & bottom white help bar (y=843..889)
     # Keep left snowflake icon intact (first ~30px of each header span), wipe text only!
     d = ImageDraw.Draw(img)
-    hdr_col = (182, 174, 196, 255)
+    hdr_col = (165, 206, 224, 255) if edition == "fd" else (182, 174, 196, 255)
     headers = [
         ((161, 74, 440, 105), "系统设置 / SYSTEM"),
         ((601, 74, 880, 105), "演出设置 / DIRECTION"),
@@ -455,10 +479,10 @@ def render_opt_sheet1(orig_s1: Image.Image, orig_s2: Image.Image) -> Image.Image
     return img
 
 
-def render_opt_sheet2(orig_s2: Image.Image, orig_s1: Image.Image) -> Image.Image:
+def render_opt_sheet2(orig_s2: Image.Image, orig_s1: Image.Image, edition: str = "base") -> Image.Image:
     img = orig_s2.copy()
     d = ImageDraw.Draw(img)
-    hdr_col = (182, 174, 196, 255)
+    hdr_col = (165, 206, 224, 255) if edition == "fd" else (182, 174, 196, 255)
     # Top white header bar (snowflake ends before x=161)
     d.rectangle([161, 74, 720, 105], fill=(255, 255, 255, 255))
     draw_text_left(img, 165, 77, "角色个别设置 / CHARACTER SETTING", hdr_col, 23, max_w=545, medium=True)
@@ -496,15 +520,25 @@ def render_opt_sheet2(orig_s2: Image.Image, orig_s1: Image.Image) -> Image.Image
     return img
 
 
-def render_opt_parts(orig: Image.Image) -> Image.Image:
+def render_opt_parts(orig: Image.Image, edition: str = "base") -> Image.Image:
     img = orig.copy()
-    CYAN_BG = (121, 201, 224)
     WHITE_BG = (255, 255, 255)
-    STATE_COLORS = [
-        (CYAN_BG, (255, 255, 255, 255)),       # state 0: cyan pill, white text
-        (WHITE_BG, (92, 184, 212, 255)),       # state 1: white pill, cyan text (hover)
-        (WHITE_BG, (242, 142, 178, 255)),      # state 2: white pill, pink text (selected)
-    ]
+    if edition == "fd":
+        PILL_BG = (93, 192, 245)
+        STATE_COLORS = [
+            (PILL_BG, (255, 255, 255, 255)),       # state 0: sky-blue pill, white text
+            (WHITE_BG, (72, 178, 240, 255)),       # state 1: white pill, sky-blue text (hover)
+            (WHITE_BG, (245, 185, 20, 255)),       # state 2: white pill, golden text (selected)
+        ]
+        hdr_col = (165, 206, 224, 255)
+    else:
+        PILL_BG = (121, 201, 224)
+        STATE_COLORS = [
+            (PILL_BG, (255, 255, 255, 255)),       # state 0: cyan pill, white text
+            (WHITE_BG, (92, 184, 212, 255)),       # state 1: white pill, cyan text (hover)
+            (WHITE_BG, (242, 142, 178, 255)),      # state 2: white pill, pink text (selected)
+        ]
+        hdr_col = (182, 174, 196, 255)
 
     # 1) Row 0 tabs (y=0..40): slanted parallelogram tabs with snowflakes on right!
     # Keep left diagonal edge (x0..x0+36) and right snowflake area untouched; fill middle & draw text.
@@ -560,6 +594,9 @@ def render_opt_parts(orig: Image.Image) -> Image.Image:
     ]
 
     for row_idx, stride, labels in PILL_ROWS:
+        if edition == "fd" and row_idx == 14:
+            # FD opt_parts leaves row 14 transparent/unused (no Original/Finale voice toggle).
+            continue
         y0 = 80 + row_idx * 30
         y1 = y0 + 30
         for opt_i, lbl in enumerate(labels):
@@ -592,9 +629,9 @@ def render_opt_parts(orig: Image.Image) -> Image.Image:
         fill_solid_preserve_alpha(img, (bx0 + 29, 634, bx1 - 4, 660), bg_rgb)
         draw_text_centered(img, (bx0 + 27, 633, bx1 - 4, 661), "更换字体", txt_col, start_size=18, medium=True, y_nudge=-1)
 
-    # 4) "フォント選択/FONT SELECT" popup header (x=0..270, y=670..700): white bar with lavender snowflake at x=4..28
+    # 4) "フォント選択/FONT SELECT" popup header (x=0..270, y=670..700): white bar with snowflake at x=4..28
     fill_solid_preserve_alpha(img, (29, 673, 266, 698), WHITE_BG)
-    draw_text_centered(img, (27, 672, 266, 699), "字体选择 / FONT", (182, 174, 196, 255), start_size=18, medium=True, y_nudge=-1)
+    draw_text_centered(img, (27, 672, 266, 699), "字体选择 / FONT", hdr_col, start_size=18, medium=True, y_nudge=-1)
 
     return img
 
@@ -632,18 +669,24 @@ def render_sys_caption(name: str, w: int, h: int) -> Image.Image:
     return img
 
 
-def render_sys_window_front(orig: Image.Image) -> Image.Image:
+def render_sys_window_front(orig: Image.Image, edition: str = "base") -> Image.Image:
     img = orig.copy()
-    # Top line is y=9..24; full title "アストラエアの白き永遠 FHD Re:Eternity" spans x=350..1570, y=25..78;
-    # English subtitle is y=79..89; geometric arcs sit outside x=350..1570 or y>=90.
+    # Top line is y=9..24; full title spans x=260..1660 (FD) or x=350..1570 (Base), y=25..78;
+    # English subtitle is y=79..89; geometric arcs sit outside or y>=90.
+    x_lo, x_hi = (250, 1670) if edition == "fd" else (350, 1570)
+    title_txt = (
+        "星辰恋曲的白色永恒 FHD Finale -白星之梦-"
+        if edition == "fd"
+        else "星辰恋曲的白色永恒 FHD Re:Eternity"
+    )
     px = img.load()
     for y in range(25, 79):
-        for x in range(350, 1570):
+        for x in range(x_lo, x_hi):
             px[x, y] = (0, 0, 0, 0)
     draw_text_centered(
         img,
-        (360, 20, 1560, 80),
-        "星辰恋曲的白色永恒 FHD Re:Eternity",
+        (x_lo + 10, 20, x_hi - 10, 80),
+        title_txt,
         (255, 255, 255, 255),
         start_size=50,
         medium=True,
@@ -699,15 +742,16 @@ def render_menu_yes_no(name: str, w: int, h: int) -> Image.Image:
     return img
 
 
-def render_menu_bg(orig: Image.Image) -> Image.Image:
+def render_menu_bg(orig: Image.Image, edition: str = "base") -> Image.Image:
     img = orig.copy()
     # 1) Top white header bar (500x200): snowflakes at x=142..164 and x=336..358; wipe text x=165..335, y=4..28
     fill_solid_preserve_alpha(img, (165, 4, 335, 28), (255, 255, 255))
+    hdr_col = (165, 206, 224, 255) if edition == "fd" else (214, 198, 224, 255)
     draw_text_centered(
         img,
         (165, 2, 335, 29),
         "确认 / Confirm",
-        (214, 198, 224, 255),
+        hdr_col,
         start_size=21,
         medium=True,
         y_nudge=-1,
@@ -799,35 +843,41 @@ def render_x_kinshi(w: int, h: int) -> Image.Image:
     return img
 
 
-def render_help_sys(orig: Image.Image) -> Image.Image:
+def render_help_sys(orig: Image.Image, edition: str = "base") -> Image.Image:
     img = orig.copy()
     # 1280x830 panel:
     # 1) Top white title bar (snowflakes at x=508..536 and x=744..772; text x=538..742, y=6..36)
     fill_solid_preserve_alpha(img, (538, 4, 742, 38), (255, 255, 255))
+    hdr_col = (165, 206, 224, 255) if edition == "fd" else (206, 194, 218, 255)
     draw_text_centered(
         img,
         (536, 4, 744, 38),
         "操作说明 / Help",
-        (206, 194, 218, 255),
+        hdr_col,
         start_size=26,
         medium=True,
         y_nudge=-1,
     )
 
-    # 2) Clean frosted lavender-to-sky-blue gradient interior (preserves outer border & top title bar,
+    # 2) Clean frosted gradient interior (preserves outer border & top title bar,
     #    zero vertical streaking, soft blended snowflake edges!)
     w, h = img.size
     grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gpx = grad.load()
-    # Smooth gradient matching original top=(205,186,225) -> mid=(184,187,223) -> bot=(164,199,228)
+    if edition == "fd":
+        # FD Finale warm sage-gold -> soft aqua-blue gradient
+        c_top, c_mid, c_bot = (204, 214, 196), (176, 208, 212), (146, 198, 222)
+    else:
+        # Base lavender -> sky-blue gradient
+        c_top, c_mid, c_bot = (205, 186, 225), (184, 187, 223), (164, 199, 228)
     for y in range(44, h - 8):
         t = (y - 44) / max(1, (h - 52))
         if t < 0.5:
             u = t * 2.0
-            c = (int(205*(1-u)+184*u), int(186*(1-u)+187*u), int(225*(1-u)+223*u), 240)
+            c = (int(c_top[0]*(1-u)+c_mid[0]*u), int(c_top[1]*(1-u)+c_mid[1]*u), int(c_top[2]*(1-u)+c_mid[2]*u), 240)
         else:
             u = (t - 0.5) * 2.0
-            c = (int(184*(1-u)+164*u), int(187*(1-u)+199*u), int(223*(1-u)+228*u), 240)
+            c = (int(c_mid[0]*(1-u)+c_bot[0]*u), int(c_mid[1]*(1-u)+c_bot[1]*u), int(c_mid[2]*(1-u)+c_bot[2]*u), 240)
         for x in range(14, w - 14):
             gpx[x, y] = c
     # Feather edges gently so outer frame border stays crisp while ZERO old text ghosts through!
@@ -887,15 +937,21 @@ def render_help_sys(orig: Image.Image) -> Image.Image:
 # ==============================================================================
 # 5. ALBUM / GALLERY (a_mas_p1, a_cg_p3, a_bu_cp1, a_sndt_*)
 # ==============================================================================
-def render_a_mas_p1(orig: Image.Image) -> Image.Image:
+def render_a_mas_p1(orig: Image.Image, edition: str = "base") -> Image.Image:
     img = orig.copy()
-    CYAN_BG = (121, 201, 224)
     WHITE_BG = (255, 255, 255)
-    STATES = [
-        (CYAN_BG, (255, 255, 255, 255)),
-        (WHITE_BG, (92, 184, 212, 255)),
-        (WHITE_BG, (242, 142, 178, 255)),
-    ]
+    if edition == "fd":
+        STATES = [
+            ((93, 192, 245), (255, 255, 255, 255)),
+            (WHITE_BG, (72, 178, 240, 255)),
+            (WHITE_BG, (245, 185, 20, 255)),
+        ]
+    else:
+        STATES = [
+            ((121, 201, 224), (255, 255, 255, 255)),
+            (WHITE_BG, (92, 184, 212, 255)),
+            (WHITE_BG, (242, 142, 178, 255)),
+        ]
     # Bottom 2 rows: y=390..420 ("HDエディション"), y=420..450 ("ORエディション"), 3 states × 200px wide
     for row_y, label in [(390, "HD重制版"), (420, "原版BGM")]:
         for st in range(3):
@@ -922,17 +978,24 @@ def render_a_cg_p3(w: int, h: int) -> Image.Image:
     return img
 
 
-def render_a_bu_cp1(orig: Image.Image) -> Image.Image:
+def render_a_bu_cp1(orig: Image.Image, edition: str = "base") -> Image.Image:
     img = orig.copy()
-    # 1500x720: costume buttons are 2 rows × 60px high at y=240..360, each button 150px wide!
-    # Original text is alpha-cutout inside the teal pill, so fill OPAQUE teal inside inner rect
-    # (keeping outer rounded corner alpha intact!) before drawing crisp white Chinese labels.
+    # Base (1500x720): 2 rows x 60px at y=240..360; FD (1500x780): 3 rows x 60px at y=240..420.
     px = orig.load()
-    btn_bg = px[10, 252][:3]  # exact teal pill RGB sampled from original!
+    btn_bg = px[10, 252][:3]  # exact pill RGB sampled from original!
     d = ImageDraw.Draw(img)
-    costumes_r0 = ["制服", "制服+", "私服", "私服+", "睡衣", "睡衣+", "泳装", "振袖", "体操服", "围裙"]
-    costumes_r1 = ["围裙+", "白大褂", "巫女服", "宇航服", "女仆装", "女仆装+", "——"]
-    for row_i, row_labels in enumerate([costumes_r0, costumes_r1]):
+    if edition == "fd":
+        costume_rows = [
+            ["制服", "制服+", "私服", "私服+", "私服++", "私服+++", "睡衣", "睡衣+", "泳装", "泳装+"],
+            ["幼年", "振袖", "夏装", "围裙", "围裙+", "白大褂", "巫女装束", "宇航服", "女仆装", "女仆装+"],
+            ["魔法少女", "魔法少女+", "白", "黑", "——"],
+        ]
+    else:
+        costume_rows = [
+            ["制服", "制服+", "私服", "私服+", "睡衣", "睡衣+", "泳装", "振袖", "体操服", "围裙"],
+            ["围裙+", "白大褂", "巫女服", "宇航服", "女仆装", "女仆装+", "——"],
+        ]
+    for row_i, row_labels in enumerate(costume_rows):
         y0 = 240 + row_i * 60
         y1 = y0 + 60
         for col_i, lbl in enumerate(row_labels):
@@ -1003,13 +1066,79 @@ BGM_TITLES_CHS = {
 }
 
 
-def render_bgm_title(name: str, w: int, h: int) -> Image.Image:
+# FD Finale Japanese BGM track titles (a_sndt_01..76; 61 JP tracks, 15 pure-English skipped!)
+FD_BGM_TITLES_CHS = {
+    "a_sndt_01": "欢欣之境",
+    "a_sndt_02": "悠久的小夜曲",
+    "a_sndt_03": "崭新世界的开端",
+    "a_sndt_04": "淡雪的风景",
+    "a_sndt_05": "寻找幸福的碎片",
+    "a_sndt_06": "梦中憧憬的日常",
+    "a_sndt_07": "白星之梦",
+    "a_sndt_09": "虚幻之雪",
+    "a_sndt_11": "Pathetic. ～邂逅～",
+    "a_sndt_12": "Pathetic. ～思念～",
+    "a_sndt_13": "雪声",
+    "a_sndt_14": "樱花抄",
+    "a_sndt_15": "粉雪的妖精 -Grand Finale arrange-",
+    "a_sndt_16": "以魔法少女月叶之名！",
+    "a_sndt_17": "欢欣之境 -arrange-",
+    "a_sndt_18": "白色樱花绽放 -arrange-",
+    "a_sndt_19": "Dreams come true -繁花盛开的地球之下- -arrange-",
+    "a_sndt_20": "欢欣之境 -fortune arrange-",
+    "a_sndt_21": "雪之妖精之歌 -inst-",
+    "a_sndt_23": "雪之妖精之歌 ～elfin'Lied of snowy lullaby.～",
+    "a_sndt_24": "白色樱花绽放",
+    "a_sndt_25": "Dream come true -繁花盛开的地球之下-",
+    "a_sndt_28": "崭新的开始",
+    "a_sndt_30": "黄昏的练习曲",
+    "a_sndt_31": "缘之夜",
+    "a_sndt_32": "能力者的假日",
+    "a_sndt_33": "在雪空歌唱的少女们",
+    "a_sndt_34": "童话物语",
+    "a_sndt_35": "在星天宫的庭院 -Astralair arrange-",
+    "a_sndt_36": "少女的亢奋时刻！",
+    "a_sndt_37": "梦色☆雪色",
+    "a_sndt_38": "惩罚时间！",
+    "a_sndt_39": "能力者们",
+    "a_sndt_41": "雪幻的灵药",
+    "a_sndt_42": "指尖共鸣",
+    "a_sndt_43": "在飞舞的雪中闪耀",
+    "a_sndt_44": "感质的思念",
+    "a_sndt_45": "粉雪的妖精 -everyday arrange-",
+    "a_sndt_46": "躁动不安的心跳",
+    "a_sndt_47": "预知",
+    "a_sndt_49": "雪空的挽歌",
+    "a_sndt_51": "纯白世界的因果律",
+    "a_sndt_52": "苍穹飞舞的光辉碎片",
+    "a_sndt_53": "悠久的旋律",
+    "a_sndt_54": "超能力效应",
+    "a_sndt_56": "女武神的咆哮",
+    "a_sndt_58": "内心深处的孩童",
+    "a_sndt_59": "纯白的天空",
+    "a_sndt_61": "纯白的境界线 ～欢迎回来～",
+    "a_sndt_62": "遥远群星的记忆",
+    "a_sndt_63": "粉雪的妖精",
+    "a_sndt_64": "永久起舞的雪之诗 II",
+    "a_sndt_65": "温柔的结晶",
+    "a_sndt_67": "直到冬日终结之时",
+    "a_sndt_68": "将一切染上白雪 ～never ending snow～",
+    "a_sndt_69": "那份思念，直至无限",
+    "a_sndt_70": "永远",
+    "a_sndt_71": "比白雪更加温柔",
+    "a_sndt_74": "雪之妖精之歌 ～Never ending love song～ -inst-",
+    "a_sndt_75": "雪之妖精之歌",
+    "a_sndt_76": "雪之妖精之歌 ～Never ending love song～",
+}
+
+
+def render_bgm_title(name: str, w: int, h: int, title_map: dict[str, str]) -> Image.Image:
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw_text_left(
         img,
         4,
         4,
-        BGM_TITLES_CHS[name],
+        title_map[name],
         (255, 255, 255, 255),
         24,
         max_w=w - 10,
@@ -1054,17 +1183,30 @@ def make_ba_sheet(
 
 
 def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Generate Simplified Chinese UI bitmap overrides.")
+    parser.add_argument("--edition", choices=["base", "fd"], default="base")
+    parser.add_argument("--source", type=Path, default=None)
+    parser.add_argument("--out", type=Path, default=None)
+    args = parser.parse_args()
+
+    edition = args.edition
+    cfg = EDITION_CONFIG[edition]
+    game_dir: Path = args.source or cfg["game_dir"]
+    out_dir: Path = args.out or cfg["out_dir"]
+    strings_src: Path = cfg["strings_file"]
+    preview_prefix: str = cfg["preview_prefix"]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 
-    reader = GraphBinReader(GAME_DIR / "graph.bin")
+    reader = GraphBinReader(game_dir / "graph.bin")
     manifest_entries: list[dict] = []
     originals: dict[str, Image.Image] = {}
     localized: dict[str, Image.Image] = {}
 
     def record(name: str, orig_img: Image.Image, new_img: Image.Image, meta: dict, category: str) -> None:
         assert new_img.size == (meta["width"], meta["height"]), f"Dim mismatch for {name}: {new_img.size} vs {(meta['width'], meta['height'])}"
-        out_png = OUT_DIR / f"{name}.png"
+        out_png = out_dir / f"{name}.png"
         if meta["nvsg_type"] == 0:
             new_img.convert("RGB").save(out_png, optimize=True)
         else:
@@ -1080,27 +1222,27 @@ def main() -> None:
     # 1. Config sheets & parts
     s1_orig, s1_meta = reader.read("opt_sheet1")
     s2_orig, s2_meta = reader.read("opt_sheet2")
-    record("opt_sheet1", s1_orig, render_opt_sheet1(s1_orig, s2_orig), s1_meta, "config")
-    record("opt_sheet2", s2_orig, render_opt_sheet2(s2_orig, s1_orig), s2_meta, "config")
+    record("opt_sheet1", s1_orig, render_opt_sheet1(s1_orig, s2_orig, edition), s1_meta, "config")
+    record("opt_sheet2", s2_orig, render_opt_sheet2(s2_orig, s1_orig, edition), s2_meta, "config")
 
     op_orig, op_meta = reader.read("opt_parts")
-    record("opt_parts", op_orig, render_opt_parts(op_orig), op_meta, "config")
+    record("opt_parts", op_orig, render_opt_parts(op_orig, edition), op_meta, "config")
 
     # 2. Config tooltips opt_001..opt_037
     for name in sorted(OPT_TOOLTIPS.keys()):
         o, m = reader.read(name)
-        record(name, o, render_opt_tooltip(name, m["width"], m["height"]), m, "config_tooltip")
+        record(name, o, render_opt_tooltip(name, m["width"], m["height"], edition), m, "config_tooltip")
 
     # 3. System menu captions & header
     for name in sorted(SYS_CAPTIONS.keys()):
         o, m = reader.read(name)
         record(name, o, render_sys_caption(name, m["width"], m["height"]), m, "system_menu")
     swf_o, swf_m = reader.read("sys_window_front")
-    record("sys_window_front", swf_o, render_sys_window_front(swf_o), swf_m, "system_menu")
+    record("sys_window_front", swf_o, render_sys_window_front(swf_o, edition), swf_m, "system_menu")
 
     # 4. Confirm dialogs
     mb_o, mb_m = reader.read("menu_bg")
-    record("menu_bg", mb_o, render_menu_bg(mb_o), mb_m, "confirm_dialog")
+    record("menu_bg", mb_o, render_menu_bg(mb_o, edition), mb_m, "confirm_dialog")
     for name in sorted(MENU_MESSAGES.keys()):
         o, m = reader.read(name)
         record(name, o, render_menu_message(name, m["width"], m["height"]), m, "confirm_dialog")
@@ -1117,82 +1259,80 @@ def main() -> None:
     xk_o, xk_m = reader.read("x禁止")
     record("x禁止", xk_o, render_x_kinshi(xk_m["width"], xk_m["height"]), xk_m, "misc")
     hs_o, hs_m = reader.read("help_sys")
-    record("help_sys", hs_o, render_help_sys(hs_o), hs_m, "help")
+    record("help_sys", hs_o, render_help_sys(hs_o, edition), hs_m, "help")
 
     # 6. Album / Gallery & BGM titles
     am_o, am_m = reader.read("a_mas_p1")
-    record("a_mas_p1", am_o, render_a_mas_p1(am_o), am_m, "album")
+    record("a_mas_p1", am_o, render_a_mas_p1(am_o, edition), am_m, "album")
     ac_o, ac_m = reader.read("a_cg_p3")
     record("a_cg_p3", ac_o, render_a_cg_p3(ac_m["width"], ac_m["height"]), ac_m, "album")
     ab_o, ab_m = reader.read("a_bu_cp1")
-    record("a_bu_cp1", ab_o, render_a_bu_cp1(ab_o), ab_m, "album")
-    for name in sorted(BGM_TITLES_CHS.keys()):
+    record("a_bu_cp1", ab_o, render_a_bu_cp1(ab_o, edition), ab_m, "album")
+    bgm_titles = FD_BGM_TITLES_CHS if edition == "fd" else BGM_TITLES_CHS
+    for name in sorted(bgm_titles.keys()):
         o, m = reader.read(name)
-        record(name, o, render_bgm_title(name, m["width"], m["height"]), m, "album_bgm")
+        record(name, o, render_bgm_title(name, m["width"], m["height"], bgm_titles), m, "album_bgm")
 
     # Write manifest for patch.pak packer
     manifest = {
         "version": 1,
+        "edition": edition,
         "font": "LXGW WenKai (Regular / Medium)",
         "total_overrides": len(manifest_entries),
         "entries": manifest_entries,
     }
-    manifest_path = OUT_DIR / "l10n_manifest.json"
+    manifest_path = out_dir / "l10n_manifest.json"
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
-    # Also copy l10n_strings.json alongside manifest for patch.pak!
-    strings_src = L10N_DIR / "l10n_strings.json"
+    # Also copy edition strings JSON alongside manifest for patch.pak!
     if strings_src.exists():
-        (OUT_DIR / "l10n_strings.json").write_bytes(strings_src.read_bytes())
+        (out_dir / strings_src.name).write_bytes(strings_src.read_bytes())
 
-    print(f"Generated {len(manifest_entries)} localized UI PNGs + {manifest_path}")
+    print(f"[{edition}] Generated {len(manifest_entries)} localized UI PNGs + {manifest_path}")
 
     # Generate high-res Before-vs-After preview contact sheets for visual inspection!
-    # Sheet 1: Config Main Screen & Character Screen & Buttons (full clarity!)
     make_ba_sheet(
         [
             ("opt_sheet1 (Settings Main)", originals["opt_sheet1"], localized["opt_sheet1"]),
             ("opt_sheet2 (Character Settings)", originals["opt_sheet2"], localized["opt_sheet2"]),
             ("opt_parts (Buttons & Tabs)", originals["opt_parts"].crop((0, 0, 1890, 700)), localized["opt_parts"].crop((0, 0, 1890, 700))),
         ],
-        PREVIEW_DIR / "preview_config_sheets.png",
+        PREVIEW_DIR / f"{preview_prefix}config_sheets.png",
         cols=1,
         cell_w=1920,
         cell_h=560,
     )
-    # Also save 1:1 full-res localized opt_sheet1 for crisp inspection!
-    localized["opt_sheet1"].convert("RGB").save(PREVIEW_DIR / "preview_opt_sheet1_full.png", optimize=True)
-    localized["opt_parts"].crop((0, 0, 1890, 705)).save(PREVIEW_DIR / "preview_opt_parts_full.png", optimize=True)
+    localized["opt_sheet1"].convert("RGB").save(PREVIEW_DIR / f"{preview_prefix}opt_sheet1_full.png", optimize=True)
+    localized["opt_parts"].crop((0, 0, 1890, 705)).save(PREVIEW_DIR / f"{preview_prefix}opt_parts_full.png", optimize=True)
 
-    # Sheet 2: Settings Tooltips sample (16 representative across opt_001..037)
     tip_keys = ["opt_001", "opt_002", "opt_004", "opt_007", "opt_012", "opt_017", "opt_023", "opt_025", "opt_029", "opt_031", "opt_033", "opt_034", "opt_036", "opt_037"]
-    make_ba_sheet([(k, originals[k], localized[k]) for k in tip_keys], PREVIEW_DIR / "preview_config_tooltips.png", cols=2, cell_w=1100, cell_h=170)
+    make_ba_sheet([(k, originals[k], localized[k]) for k in tip_keys], PREVIEW_DIR / f"{preview_prefix}config_tooltips.png", cols=2, cell_w=1100, cell_h=170)
 
-    # Sheet 3: System Menu & Confirmation Dialogs
     sm_keys = [
         "menu_bg", "menu_exit_mes", "menu_ow_mes", "menu_del_mes", "menu_init_mes", "menu_title_mes", "menu_yes_1", "menu_yes_2", "menu_no_1", "menu_no_2",
         "sys_config_M", "sys_save_M", "sys_load_M", "sys_exit_M", "sys_return_M", "sys_window_front",
     ]
-    make_ba_sheet([(k, originals[k], localized[k]) for k in sm_keys], PREVIEW_DIR / "preview_sys_menu_dialogs.png", cols=2, cell_w=1040, cell_h=170)
+    make_ba_sheet([(k, originals[k], localized[k]) for k in sm_keys], PREVIEW_DIR / f"{preview_prefix}sys_menu_dialogs.png", cols=2, cell_w=1040, cell_h=170)
 
-    # Sheet 4: Quick-Bar Tooltips, Help Screen, Notification & Album
+    bgm_sample = ["a_sndt_01", "a_sndt_07", "a_sndt_16", "a_sndt_61"] if edition == "fd" else ["a_sndt_02", "a_sndt_12", "a_sndt_45"]
     fh_keys = [
         "fc_save_help", "fc_load_help", "fc_qsave_help", "fc_back_help", "fc_play_help", "fc_skip_help",
         "fc_system_help", "fc_wincls_help", "sidewindow", "x禁止",
-        "a_cg_p3", "a_sndt_02", "a_sndt_12", "a_sndt_45",
-    ]
-    make_ba_sheet([(k, originals[k], localized[k]) for k in fh_keys], PREVIEW_DIR / "preview_fc_and_misc.png", cols=2, cell_w=1040, cell_h=130)
+        "a_cg_p3",
+    ] + bgm_sample
+    make_ba_sheet([(k, originals[k], localized[k]) for k in fh_keys], PREVIEW_DIR / f"{preview_prefix}fc_and_misc.png", cols=2, cell_w=1040, cell_h=130)
 
+    costume_crop_h = 425 if edition == "fd" else 365
     make_ba_sheet(
         [
             ("help_sys (Controls Guide)", originals["help_sys"], localized["help_sys"]),
             ("a_mas_p1 (Album BGM Switch)", originals["a_mas_p1"].crop((0, 380, 620, 450)), localized["a_mas_p1"].crop((0, 380, 620, 450))),
-            ("a_bu_cp1 (Bustshot Costumes)", originals["a_bu_cp1"].crop((0, 235, 1500, 365)), localized["a_bu_cp1"].crop((0, 235, 1500, 365))),
+            ("a_bu_cp1 (Bustshot Costumes)", originals["a_bu_cp1"].crop((0, 235, 1500, costume_crop_h)), localized["a_bu_cp1"].crop((0, 235, 1500, costume_crop_h))),
         ],
-        PREVIEW_DIR / "preview_help_and_album.png",
+        PREVIEW_DIR / f"{preview_prefix}help_and_album.png",
         cols=1,
         cell_w=1800,
-        cell_h=460,
+        cell_h=480,
     )
 
 

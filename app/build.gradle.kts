@@ -18,9 +18,11 @@ val keystoreProps =
         candidates.firstOrNull { it.exists() }?.inputStream()?.use { load(it) }
     }
 
-val generatedAssetsDir = layout.buildDirectory.dir("generated/we-assets")
+val generatedCommonAssetsDir = layout.buildDirectory.dir("generated/we-assets-common")
+val generatedBaseAssetsDir = layout.buildDirectory.dir("generated/we-assets-base")
+val generatedFdAssetsDir = layout.buildDirectory.dir("generated/we-assets-fd")
 
-val stageRuntimeAssets by tasks.registering(Sync::class) {
+val stageFontAssets by tasks.registering(Sync::class) {
     val lxgwDir = System.getenv("LXGW_WENKAI_FONT_DIR")
     if (!lxgwDir.isNullOrBlank()) {
         val regularFont = file("$lxgwDir/LXGWWenKai-Regular.ttf")
@@ -33,6 +35,10 @@ val stageRuntimeAssets by tasks.registering(Sync::class) {
             }
         }
     }
+    into(generatedCommonAssetsDir)
+}
+
+val stageBasePatchAssets by tasks.registering(Sync::class) {
     val patchDir = rootProject.file("build_assets/patch")
     if (patchDir.isDirectory) {
         from(patchDir) {
@@ -42,7 +48,20 @@ val stageRuntimeAssets by tasks.registering(Sync::class) {
             }
         }
     }
-    into(generatedAssetsDir)
+    into(generatedBaseAssetsDir)
+}
+
+val stageFdPatchAssets by tasks.registering(Sync::class) {
+    val patchDir = rootProject.file("build_assets_fd/patch")
+    if (patchDir.isDirectory) {
+        from(patchDir) {
+            into("patch")
+            filePermissions {
+                unix("0644")
+            }
+        }
+    }
+    into(generatedFdAssetsDir)
 }
 
 android {
@@ -50,8 +69,9 @@ android {
     compileSdk = 35
     ndkVersion = "29.0.14206865"
 
+    flavorDimensions += "edition"
+
     defaultConfig {
-        applicationId = "com.whiteeternity.game"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
@@ -72,6 +92,37 @@ android {
                         "-DWE_BUILD_TESTS=OFF",
                     )
             }
+        }
+    }
+
+    productFlavors {
+        create("base") {
+            dimension = "edition"
+            applicationId = "com.whiteeternity.game"
+            resValue("string", "app_name", "星辰恋曲的白色永恒")
+            manifestPlaceholders["pkgGraphics"] = "com.whiteeternity.assets.graphics"
+            manifestPlaceholders["pkgAudio"] = "com.whiteeternity.assets.audio"
+            buildConfigField("String", "EDITION_ID", "\"base\"")
+            buildConfigField("String", "EDITION_TITLE", "\"星辰恋曲的白色永恒 FHD\"")
+            buildConfigField("String", "PKG_GRAPHICS", "\"com.whiteeternity.assets.graphics\"")
+            buildConfigField("String", "PKG_AUDIO", "\"com.whiteeternity.assets.audio\"")
+            buildConfigField("String", "HCB_ASSET_PATH", "\"patch/WhiteEternity.hcb\"")
+            buildConfigField("String", "SNOW_TABLE_PATH", "\"tables/snow_sjis_to_chs.json\"")
+            buildConfigField("String", "L10N_TABLE_PATH", "\"tables/l10n_strings.json\"")
+        }
+        create("fd") {
+            dimension = "edition"
+            applicationId = "com.whiteeternity.fd.game"
+            resValue("string", "app_name", "星辰恋曲的白色永恒 Finale")
+            manifestPlaceholders["pkgGraphics"] = "com.whiteeternity.fd.assets.graphics"
+            manifestPlaceholders["pkgAudio"] = "com.whiteeternity.fd.assets.audio"
+            buildConfigField("String", "EDITION_ID", "\"fd\"")
+            buildConfigField("String", "EDITION_TITLE", "\"星辰恋曲的白色永恒 Finale\"")
+            buildConfigField("String", "PKG_GRAPHICS", "\"com.whiteeternity.fd.assets.graphics\"")
+            buildConfigField("String", "PKG_AUDIO", "\"com.whiteeternity.fd.assets.audio\"")
+            buildConfigField("String", "HCB_ASSET_PATH", "\"patch/AstralAirFinale.hcb\"")
+            buildConfigField("String", "SNOW_TABLE_PATH", "\"tables/snow_fd_sjis_to_chs.json\"")
+            buildConfigField("String", "L10N_TABLE_PATH", "\"tables/l10n_fd_strings.json\"")
         }
     }
 
@@ -136,7 +187,13 @@ android {
 
     sourceSets {
         getByName("main") {
-            assets.srcDir(generatedAssetsDir)
+            assets.srcDir(generatedCommonAssetsDir)
+        }
+        getByName("base") {
+            assets.srcDir(generatedBaseAssetsDir)
+        }
+        getByName("fd") {
+            assets.srcDir(generatedFdAssetsDir)
         }
     }
 
@@ -155,7 +212,7 @@ android {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(stageRuntimeAssets)
+    dependsOn(stageFontAssets, stageBasePatchAssets, stageFdPatchAssets)
 }
 
 dependencies {

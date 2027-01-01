@@ -17,6 +17,7 @@ import zlib
 from pathlib import Path
 from PIL import Image
 
+from pack_assets import EDITION_DEFAULTS, read_fvp_bin_index
 from wepk_format import (
     FRAME_SLICE_FMT,
     WepkCodec,
@@ -27,6 +28,11 @@ from wepk_format import (
 
 MAX_COMPANION_APK_BYTES = int(1.88 * 1024 * 1024 * 1024)
 MAX_GRAND_TOTAL_BYTES = int(3.90 * 1024 * 1024 * 1024)
+
+EXPECTED_EDITION_ENTRIES: dict[str, int] = {
+    "base": 40168,
+    "fd": 12274,
+}
 
 
 def verify_audio_blob(blob: bytes, expected_ch: int, label: str) -> float:
@@ -101,23 +107,47 @@ def verify_video(path: Path, expect_audio: bool) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", type=Path, default=Path("/home/dwchen/下载/White-Eternity/本体"))
-    ap.add_argument("--out", type=Path, default=Path("/home/dwchen/文档/White-Eternity/build_assets"))
+    ap.add_argument("--edition", choices=["base", "fd"], default="base")
+    ap.add_argument("--src", "--source", dest="src", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
+
+    defaults = EDITION_DEFAULTS[args.edition]
+    src_dir = args.src if args.src is not None else Path(defaults["src"])
+    out_dir = args.out if args.out is not None else Path(defaults["out"])
 
     rng = random.Random(args.seed)
     lib = load_native_lib()
 
     pak_paths = [
-        args.out / "graphics" / "graphics_ui.pak",
-        args.out / "graphics" / "graphics_bg.pak",
-        args.out / "graphics" / "graphics_bs.pak",
-        args.out / "graphics" / "graphics_cg.pak",
-        args.out / "audio" / "audio_bgm.pak",
-        args.out / "audio" / "audio_voice.pak",
-        args.out / "audio" / "audio_se.pak",
+        out_dir / "graphics" / "graphics_ui.pak",
+        out_dir / "graphics" / "graphics_bg.pak",
+        out_dir / "graphics" / "graphics_bs.pak",
+        out_dir / "graphics" / "graphics_cg.pak",
+        out_dir / "audio" / "audio_bgm.pak",
+        out_dir / "audio" / "audio_voice.pak",
+        out_dir / "audio" / "audio_se.pak",
     ]
+
+    # Compute expected total entry count dynamically from source .bin archives + loose graph/
+    expected_entries = 0
+    graph_bin_keys: set[bytes] = set()
+    for bp in sorted(src_dir.glob("*.bin")):
+        idx = read_fvp_bin_index(bp)
+        expected_entries += len(idx)
+        if bp.name == "graph.bin":
+            graph_bin_keys = {cp932_canonical_key("graph", raw_name) for raw_name, _, _ in idx}
+    loose_dir = src_dir / "graph"
+    loose_files = sorted(p for p in loose_dir.iterdir() if p.is_file()) if loose_dir.is_dir() else []
+    for lp in loose_files:
+        ckey = cp932_canonical_key("graph", os.fsencode(lp.name))
+        if ckey not in graph_bin_keys:
+            expected_entries += 1
+    if args.src is None and args.edition in EXPECTED_EDITION_ENTRIES:
+        assert expected_entries == EXPECTED_EDITION_ENTRIES[args.edition], (
+            f"Source {src_dir} entry count {expected_entries} != expected {EXPECTED_EDITION_ENTRIES[args.edition]}"
+        )
 
     global_hashes: dict[int, tuple[str, bytes]] = {}
     global_collisions = 0
@@ -173,33 +203,42 @@ def main() -> int:
                         else:
                             raise AssertionError(f"Unexpected graphic codec {e.codec}")
 
-                if p.name == "graphics_ui.pak":
-                    for i in range(1, 6):
-                        name = f"startmoji_t{i}".encode("ascii")
-                        ckey = cp932_canonical_key("graph", name)
+                if p.name == "graphics_ui.pak" and loose_files:
+                    for lp in loose_files:
+                        raw_name = os.fsencode(lp.name)
+                        ckey = cp932_canonical_key("graph", raw_name)
                         e = rdr.lookup(ckey)
                         assert e is not None, f"Missing loose override {ckey!r}"
                         im = Image.open(io.BytesIO(rdr.read_payload(e))).convert("RGBA")
-                        src_blob = (args.src / "graph" / f"startmoji_t{i}").read_bytes()
+                        src_blob = lp.read_bytes()
                         raw_bgra = zlib.decompress(src_blob[44:])
                         expected_im = Image.frombytes("RGBA", (e.width, e.height), raw_bgra, "raw", "BGRA")
-                        assert im.tobytes() == expected_im.tobytes(), f"startmoji_t{i} NOT bit-exact!"
-                    print("  [verify] graph/startmoji_t1..t5 loose overrides verified 100% pixel-exact!", flush=True)
+                        assert im.tobytes() == expected_im.tobytes(), f"{lp.name} NOT bit-exact!"
+                    print(f"  [verify] graph/* ({len(loose_files)} loose overrides) verified 100% pixel-exact!", flush=True)
 
             elif p.name == "audio_bgm.pak":
-                for prefix in (b"bgm/", b"bgm2/"):
+                for pfx_str in ("bgm", "bgm2"):
+                    if not (src_dir / f"{pfx_str}.bin").exists():
+                        continue
+                    prefix = f"{pfx_str}/".encode("ascii")
                     sub = [e for e in rdr.entries if e.canonical_key.startswith(prefix)]
                     assert len(sub) > 0
                     for e in rng.sample(sub, min(3, len(sub))):
                         verify_audio_blob(rdr.read_payload(e), 2, f"{p.name}:{e.canonical_key!r}")
             elif p.name == "audio_voice.pak":
-                for prefix in (b"voice/", b"voice_sv/"):
+                for pfx_str in ("voice", "voice_sv"):
+                    if not (src_dir / f"{pfx_str}.bin").exists():
+                        continue
+                    prefix = f"{pfx_str}/".encode("ascii")
                     sub = [e for e in rdr.entries if e.canonical_key.startswith(prefix)]
                     assert len(sub) > 0
                     for e in rng.sample(sub, min(5, len(sub))):
                         verify_audio_blob(rdr.read_payload(e), 1, f"{p.name}:{e.canonical_key!r}")
             elif p.name == "audio_se.pak":
-                for prefix in (b"se/", b"se_env/", b"se_sys/"):
+                for pfx_str in ("se", "se_env", "se_sys"):
+                    if not (src_dir / f"{pfx_str}.bin").exists():
+                        continue
+                    prefix = f"{pfx_str}/".encode("ascii")
                     sub = [e for e in rdr.entries if e.canonical_key.startswith(prefix)]
                     assert len(sub) > 0
                     for e in rng.sample(sub, min(3, len(sub))):
@@ -207,26 +246,28 @@ def main() -> int:
 
             print(f"  [verify] {p.name:20s}: {rdr.entry_count:6d} entries, {rdr.file_size/1048576:7.2f} MiB OK", flush=True)
 
-    assert total_entries == 40168, f"Expected 40,168 total entries, got {total_entries}"
+    assert total_entries == expected_entries, f"Expected {expected_entries:,} total entries, got {total_entries:,}"
     assert global_collisions == 0, f"Found {global_collisions} XXH3_64bits collisions!"
 
-    v_res = [
-        verify_video(args.out / "graphics" / "movie_01.mp4", True),
-        verify_video(args.out / "graphics" / "movie_02.mp4", True),
-        verify_video(args.out / "graphics" / "meffect_001.mp4", False),
-    ]
+    v_res = []
+    for sub, expect_audio in (("movie", True), ("meffect", False)):
+        sub_dir = src_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for wmv in sorted(sub_dir.glob("*.wmv")):
+            v_res.append(verify_video(out_dir / "graphics" / f"{sub}_{wmv.stem}.mp4", expect_audio))
     for vr in v_res:
         print(f"  [verify] {vr['file']:20s}: {vr['bytes']/1048576:7.2f} MiB, dur={vr['duration']}s, faststart=OK", flush=True)
 
-    patch_pak = args.out / "patch" / "patch.pak"
+    patch_pak = out_dir / "patch" / "patch.pak"
     if patch_pak.exists():
         with WepkReader(patch_pak) as prdr:
             print(f"  [verify] {'patch.pak':20s}: {prdr.entry_count:6d} entries, {prdr.file_size/1048576:7.2f} MiB OK", flush=True)
 
-    g_bytes = sum(p.stat().st_size for p in (args.out / "graphics").iterdir() if p.is_file())
-    a_bytes = sum(p.stat().st_size for p in (args.out / "audio").iterdir() if p.is_file())
+    g_bytes = sum(p.stat().st_size for p in (out_dir / "graphics").iterdir() if p.is_file())
+    a_bytes = sum(p.stat().st_size for p in (out_dir / "audio").iterdir() if p.is_file())
     tot = g_bytes + a_bytes
-    print("\n=== VERIFICATION PASSED ===")
+    print(f"\n=== VERIFICATION PASSED ({args.edition.upper()}) ===")
     print(f"  Total entries verified: {total_entries:,} (0 hash collisions)")
     print(f"  Graphics pack dir:      {g_bytes:,} B ({g_bytes / 1024**3:.3f} GiB <= 1.88 GiB)")
     print(f"  Audio pack dir:         {a_bytes:,} B ({a_bytes / 1024**3:.3f} GiB <= 1.88 GiB)")

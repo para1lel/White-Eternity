@@ -55,6 +55,35 @@ TEST(SaveFormatTest, RealGlobalSaveByteExactRoundTrip) {
     EXPECT_EQ(std::memcmp(reserialized.data(), orig_bytes.data(), orig_bytes.size()), 0);
 }
 
+TEST(SaveFormatTest, RealFdGlobalSaveByteExactRoundTrip) {
+    const std::string fd_save =
+        "/home/dwchen/下载/White-Eternity/FD/全CG存档/astralair_finale_fhd/save.bin";
+    if (!std::filesystem::exists(fd_save)) {
+        GTEST_SKIP() << "FD save.bin not present at " << fd_save;
+    }
+
+    constexpr uint16_t kFdNvGlobals = 2813;
+    constexpr size_t kFdGlobalSaveExactBytes = 1071371;
+    static_assert(ExpectedGlobalSaveBytes(kFdNvGlobals) == kFdGlobalSaveExactBytes);
+
+    std::vector<uint8_t> orig_bytes;
+    ASSERT_EQ(SaveFormat::ReadFileAll(fd_save, orig_bytes), StatusCode::kOk);
+    ASSERT_EQ(orig_bytes.size(), kFdGlobalSaveExactBytes);
+
+    GlobalSaveData parsed(kFdNvGlobals);
+    ASSERT_EQ(SaveFormat::ParseGlobalSave(orig_bytes, kFdNvGlobals, parsed), StatusCode::kOk);
+    EXPECT_EQ(parsed.non_volatile_globals.size(), kFdNvGlobals);
+    EXPECT_EQ(parsed.save_thumb_width, 160);
+    EXPECT_EQ(parsed.save_thumb_height, 90);
+    EXPECT_EQ(parsed.font_param, 40);
+    EXPECT_EQ(parsed.font_name_cp932, "\x83\x81\x83\x43\x83\x8a\x83\x49");  // メイリオ
+
+    std::vector<uint8_t> reserialized;
+    ASSERT_EQ(SaveFormat::SerializeGlobalSave(parsed, reserialized), StatusCode::kOk);
+    ASSERT_EQ(reserialized.size(), orig_bytes.size());
+    EXPECT_EQ(std::memcmp(reserialized.data(), orig_bytes.data(), orig_bytes.size()), 0);
+}
+
 TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
     const std::filesystem::path tmp_dir =
         std::filesystem::temp_directory_path() / "we_save_format_test";
@@ -81,6 +110,7 @@ TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
     arr.entries.push_back(SavedArrayEntry{
         .key = -5, .value = RawFvpValue{.tag = 5, .aux0 = 0, .aux1 = 0, .payload = 0}});
     slot.arrays.push_back(std::move(arr));
+    slot.scene_blob = {0x53, 0x43, 0x4E, 0x31, 0x01, 0x02, 0x03, 0x04};
     SavedThreadState th;
     th.active = true;
     th.pc = 0x403c5;
@@ -113,6 +143,7 @@ TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
     EXPECT_EQ(decoded.arrays[0].entries[1].value.tag, 5u);
     ASSERT_EQ(decoded.threads.size(), 1u);
     EXPECT_EQ(decoded.threads[0].pc, 0x403c5u);
+    EXPECT_EQ(decoded.scene_blob, slot.scene_blob);
 
     // End-to-end FvpVm array (GA[]) SaveCreate(3, Null) + ThreadNext -> SaveWrite -> Load
     // round-trip via FileSaveBackend.

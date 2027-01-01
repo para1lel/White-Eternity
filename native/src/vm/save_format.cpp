@@ -84,8 +84,8 @@ bool ReadString(std::span<const uint8_t> b, size_t& pos, std::string& out) {
 
 }  // namespace
 
-GlobalSaveData::GlobalSaveData()
-    : non_volatile_globals(kNonVolatileGlobalCount),
+GlobalSaveData::GlobalSaveData(uint16_t nv_global_count)
+    : non_volatile_globals(nv_global_count),
       read_bitset(kReadBitsetBytes, 0),
       font_name_cp932("\x83\x81\x83\x43\x83\x8a\x83\x49") {}  // "メイリオ"
 
@@ -277,6 +277,9 @@ StatusCode SaveFormat::SerializeSlotSave(const SlotSaveData& data, std::vector<u
             AppendRawValue(out, e.value);
         }
     }
+
+    AppendU32(out, static_cast<uint32_t>(data.scene_blob.size()));
+    out.insert(out.end(), data.scene_blob.begin(), data.scene_blob.end());
     return StatusCode::kOk;
 }
 
@@ -418,6 +421,20 @@ StatusCode SaveFormat::ParseSlotSave(std::span<const uint8_t> bytes, SlotSaveDat
             s.arrays[i].entries[k].value = ReadRawValue(bytes, pos);
             pos += 8;
         }
+    }
+
+    if (pos < bytes.size()) {
+        if (pos + 4 > bytes.size()) {
+            return StatusCode::kCorruptFormat;
+        }
+        const uint32_t scene_len = ReadU32(bytes, pos);
+        pos += 4;
+        if (pos + scene_len > bytes.size()) {
+            return StatusCode::kCorruptFormat;
+        }
+        s.scene_blob.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
+                            bytes.begin() + static_cast<std::ptrdiff_t>(pos + scene_len));
+        pos += scene_len;
     }
 
     out = std::move(s);

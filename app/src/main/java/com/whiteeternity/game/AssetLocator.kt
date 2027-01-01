@@ -60,7 +60,7 @@ class AssetLocator(
         )
 
     companion object {
-        const val PKG_GRAPHICS = "com.whiteeternity.assets.graphics"
-        const val PKG_AUDIO = "com.whiteeternity.assets.audio"
+        const val PKG_GRAPHICS = BuildConfig.PKG_GRAPHICS
+        const val PKG_AUDIO = BuildConfig.PKG_AUDIO
     }
 }

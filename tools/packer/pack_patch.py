@@ -22,6 +22,7 @@ import tempfile
 from pathlib import Path
 from PIL import Image
 
+from pack_assets import EDITION_DEFAULTS
 from wepk_format import (
     FLAG_HAS_ALPHA,
     FLAG_LOSSLESS,
@@ -56,7 +57,9 @@ def _encode_png_lossless_webp(lib: ctypes.CDLL, im: Image.Image, is_rgba: bool) 
     return data
 
 
-def build_patch(src_dir: Path, l10n_dir: Path, patch_out_dir: Path, graphics_ui_pak: Path | None) -> dict:
+def build_patch(
+    src_dir: Path, l10n_dir: Path, patch_out_dir: Path, graphics_ui_pak: Path | None, hcb_name: str = "WhiteEternity.hcb"
+) -> dict:
     manifest_path = l10n_dir / "l10n_manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"Missing l10n manifest: {manifest_path}")
@@ -162,16 +165,16 @@ def build_patch(src_dir: Path, l10n_dir: Path, patch_out_dir: Path, graphics_ui_
         if ui_reader is not None:
             ui_reader.close()
 
-    # Copy WhiteEternity.hcb atomically and verify SHA-256
-    src_hcb = src_dir / "WhiteEternity.hcb"
-    dst_hcb = patch_out_dir / "WhiteEternity.hcb"
-    tmp_hcb = patch_out_dir / "WhiteEternity.hcb.tmp"
+    # Copy .hcb atomically and verify SHA-256
+    src_hcb = src_dir / hcb_name
+    dst_hcb = patch_out_dir / hcb_name
+    tmp_hcb = patch_out_dir / f"{hcb_name}.tmp"
     shutil.copyfile(src_hcb, tmp_hcb)
     os.replace(tmp_hcb, dst_hcb)
 
     src_sha = hashlib.sha256(src_hcb.read_bytes()).hexdigest()
     dst_sha = hashlib.sha256(dst_hcb.read_bytes()).hexdigest()
-    assert src_sha == dst_sha, "WhiteEternity.hcb copy SHA-256 mismatch!"
+    assert src_sha == dst_sha, f"{hcb_name} copy SHA-256 mismatch!"
 
     # Full pixel-exact round-trip verification of ALL entries in patch.pak!
     with WepkReader(pak_path) as rdr:
@@ -209,23 +212,30 @@ def build_patch(src_dir: Path, l10n_dir: Path, patch_out_dir: Path, graphics_ui_
     }
     print(f"=== PATCH PACK BUILT & VERIFIED ===")
     print(f"  patch.pak:       {pak_info['bytes']:,} B ({pak_info['mib']:.2f} MiB), {pak_info['entries']} entries, {pak_info['hash_collisions']} collisions")
-    print(f"  WhiteEternity.hcb: {dst_hcb.stat().st_size:,} B (SHA-256 {dst_sha[:16]}...)")
+    print(f"  {dst_hcb.name:16s} {dst_hcb.stat().st_size:,} B (SHA-256 {dst_sha[:16]}...)")
     print(f"  Pixel-exact verification: {len(entries)}/{len(entries)} PASSED")
     return summary
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build Layer-1 patch.pak + stage WhiteEternity.hcb")
-    ap.add_argument("--src", type=Path, default=Path("/home/dwchen/下载/White-Eternity/本体"))
-    ap.add_argument("--l10n", type=Path, default=Path("/home/dwchen/文档/White-Eternity/build_assets/l10n_overrides"))
-    ap.add_argument("--out", type=Path, default=Path("/home/dwchen/文档/White-Eternity/build_assets/patch"))
-    ap.add_argument(
-        "--graphics-ui",
-        type=Path,
-        default=Path("/home/dwchen/文档/White-Eternity/build_assets/graphics/graphics_ui.pak"),
-    )
+    ap = argparse.ArgumentParser(description="Build Layer-1 patch.pak + stage edition .hcb")
+    ap.add_argument("--edition", choices=["base", "fd"], default="base")
+    ap.add_argument("--src", "--source", dest="src", type=Path, default=None)
+    ap.add_argument("--l10n", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--graphics-ui", type=Path, default=None)
+    ap.add_argument("--hcb", type=str, default=None)
     args = ap.parse_args()
-    build_patch(args.src, args.l10n, args.out, args.graphics_ui)
+
+    defaults = EDITION_DEFAULTS[args.edition]
+    src_dir = args.src if args.src is not None else Path(defaults["src"])
+    base_out = Path(defaults["out"])
+    l10n_dir = args.l10n if args.l10n is not None else base_out / "l10n_overrides"
+    out_dir = args.out if args.out is not None else base_out / "patch"
+    graphics_ui = args.graphics_ui if args.graphics_ui is not None else base_out / "graphics" / "graphics_ui.pak"
+    hcb_name = args.hcb if args.hcb is not None else str(defaults["hcb"])
+
+    build_patch(src_dir, l10n_dir, out_dir, graphics_ui, hcb_name=hcb_name)
     return 0
 
 

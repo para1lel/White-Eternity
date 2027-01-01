@@ -532,7 +532,8 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_TRUE(scene.PrimHit(300, false, 10, 10));
     EXPECT_TRUE(scene.PrimHit(300, false, 1910, 1070));
 
-    // PartsAssign(parts_slot, graph_slot) binds target_graph_slot WITHOUT modifying prims_[7]!
+    // PartsAssign(parts_slot, graph_slot) composites expression patch ON TOP of body GraphSlot
+    // without modifying prims_[7] or overwriting graphs_[1500] (WhiteEternity_FHD.exe 0x429700)!
     scene.PrimSetNull(0);
     scene.PrimGroupIn(7, 0);
     scene.PrimSetTile(70, 10, 50, 50, 100, 100);
@@ -544,29 +545,169 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
         LayeredVfs bs_vfs;
         bs_vfs.AddArchive(2, bs_pak);
         scene.SetVfs(&bs_vfs);
+        // Body: "graph_bs/CHR_アルビレオ_基_乗り" + Expression: "..._表情"
+        const std::string body_key(
+            "graph_bs/CHR_"
+            "\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8");
         const std::string expr_key(
             "graph_bs/CHR_"
             "\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8_\x95\x5c\x8f\xee");
-        scene.PartsLoad(7, expr_key);
-        scene.PartsAssign(7, 1500);
-        // prim 7 MUST remain untouched kGroup, while GraphSlot[1500] receives frame 0!
-        EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
+        scene.GraphLoad(1500, body_key);
         ASSERT_NE(scene.GetGraphSlot(1500), nullptr);
         ASSERT_NE(scene.GetGraphSlot(1500)->image, nullptr);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->image->frame_index, 0U);
+        const uint32_t body_w = scene.GetGraphSlot(1500)->image->width;
+        const uint32_t body_h = scene.GetGraphSlot(1500)->image->height;
 
+        scene.PartsLoad(7, expr_key);
+        scene.PartsAssign(7, 1500);
         scene.PartsSelect(7, 2);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->image->frame_index, 2U);
         scene.PartsRgb(7, 120, 90, 80);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->r, 120);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->g, 90);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->b, 80);
+
+        // prim 7 MUST remain untouched kGroup, and GraphSlot[1500] MUST keep the full body image!
+        EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->image->width, body_w);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->image->height, body_h);
+        ASSERT_NE(scene.GetPartsSlot(7), nullptr);
+        ASSERT_NE(scene.GetPartsSlot(7)->current_image, nullptr);
+        EXPECT_EQ(scene.GetPartsSlot(7)->current_frame, 2);
+        const uint32_t face_w = scene.GetPartsSlot(7)->current_image->width;
+        const uint32_t face_h = scene.GetPartsSlot(7)->current_image->height;
+        const uint16_t face_ox = scene.GetPartsSlot(7)->current_image->offset_x;
+        const uint16_t face_oy = scene.GetPartsSlot(7)->current_image->offset_y;
+
+        // Bind body graph slot 1500 to prim 71 with Z-projection & scale, attach to root 0
+        scene.PrimSetNull(0);
+        scene.PrimSetSprt(71, 1500, 100, 40);
+        scene.PrimSetOP(71, 400, 600);
+        scene.PrimSetRS(71, 50, 1200);
+        scene.PrimSetZ(71, 1500);
+        scene.PrimGroupIn(71, 0);
+
+        const auto char_cmds = scene.BuildDrawList();
+        ASSERT_EQ(char_cmds.size(), 2U);
+        EXPECT_EQ(char_cmds[0].kind, PrimKind::kSprite);
+        EXPECT_EQ(char_cmds[0].w, static_cast<float>(body_w));
+        EXPECT_EQ(char_cmds[0].h, static_cast<float>(body_h));
+
+        EXPECT_EQ(char_cmds[1].kind, PrimKind::kParts);
+        EXPECT_EQ(char_cmds[1].frame_index, 2);
+        EXPECT_EQ(char_cmds[1].w, static_cast<float>(face_w));
+        EXPECT_EQ(char_cmds[1].h, static_cast<float>(face_h));
+        EXPECT_FLOAT_EQ(char_cmds[1].x, char_cmds[0].x + static_cast<float>(face_ox));
+        EXPECT_FLOAT_EQ(char_cmds[1].y, char_cmds[0].y + static_cast<float>(face_oy));
+        EXPECT_FLOAT_EQ(char_cmds[1].ox, char_cmds[0].ox - static_cast<float>(face_ox));
+        EXPECT_FLOAT_EQ(char_cmds[1].oy, char_cmds[0].oy - static_cast<float>(face_oy));
+        EXPECT_FLOAT_EQ(char_cmds[1].x + char_cmds[1].ox, char_cmds[0].x + char_cmds[0].ox);
+        EXPECT_FLOAT_EQ(char_cmds[1].y + char_cmds[1].oy, char_cmds[0].y + char_cmds[0].oy);
+        EXPECT_FLOAT_EQ(char_cmds[1].scale_x, char_cmds[0].scale_x);
+        EXPECT_FLOAT_EQ(char_cmds[1].rot_deg, char_cmds[0].rot_deg);
+        EXPECT_FLOAT_EQ(char_cmds[1].tint_r, 1.2F);
+
+        // Unloading parts slot 7 MUST NOT erase body graph slot 1500!
+        scene.PartsLoad(7, "");
+        ASSERT_NE(scene.GetGraphSlot(1500), nullptr);
+        EXPECT_EQ(scene.GetGraphSlot(1500)->image->width, body_w);
+        EXPECT_EQ(scene.BuildDrawList().size(), 1U);
         scene.SetVfs(nullptr);
     } else {
         scene.PartsAssign(7, 1500);
         EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
         EXPECT_EQ(scene.GetPartsSlot(7)->target_graph_slot, 1500);
     }
+}
+
+TEST(SceneStateTest, SnapshotSerializeAndRestoreReplacesStaleSceneCompletely) {
+    SceneState scene;
+    const fs::path bs_path = RepoRoot() / "build_assets" / "graphics" / "graphics_bs.pak";
+    auto bs_pak = MountPakFile(bs_path);
+    LayeredVfs bs_vfs;
+    if (bs_pak) {
+        bs_vfs.AddArchive(2, bs_pak);
+        scene.SetVfs(&bs_vfs);
+    }
+
+    // Build an in-game scene (palette, tile, body+parts sprite, text buffer, camera, snow)
+    scene.ColorSet(5, ColorRgba{30, 60, 120, 255});
+    scene.V3DSet(25, -15, 40);
+    scene.PrimSetTile(12, 5, 10, 20, 300, 150);
+    scene.PrimGroupIn(12, 0);
+
+    const std::string body_key(
+        "graph_bs/CHR_\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8");
+    const std::string expr_key(
+        "graph_bs/CHR_"
+        "\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8_\x95\x5c\x8f\xee");
+    if (bs_pak) {
+        scene.GraphLoad(100, body_key);
+        scene.PartsLoad(3, expr_key);
+        scene.PartsAssign(3, 100);
+        scene.PartsSelect(3, 1);
+        scene.PrimSetSprt(15, 100, 200, 0);
+        scene.PrimGroupIn(15, 0);
+    }
+
+    scene.TextBuff(0, 800, 200);
+    scene.TextSize(0, 32, 16);
+    scene.TextSpeed(0, 0);
+    scene.TextPrint(0, "星辰恋曲的白色永恒");
+    scene.PrimSetText(20, 0, 100, 800);
+    scene.PrimGroupIn(20, 0);
+
+    SnowParams sp{};
+    sp.snow_id = 0;
+    sp.count = 20;
+    scene.SnowConfigure(sp);
+    scene.SnowStart(0, 0);
+
+    const std::vector<uint8_t> snap = scene.SerializeSceneState();
+    ASSERT_GT(snap.size(), 64U);
+
+    // Overwrite scene completely with a fake Title + Load screen (simulating Load from Title!)
+    scene.PrimSetNull(0);
+    scene.PrimSetTile(999, 1, 0, 0, 1920, 1080);
+    scene.PrimGroupIn(999, 0);
+    scene.TextClear(0);
+    scene.V3DSet(0, 0, 0);
+    scene.SnowStop(0, 0);
+    scene.GraphLoad(100, "");
+    scene.PartsLoad(3, "");
+    ASSERT_EQ(scene.BuildDrawList().size(), 1U);
+    ASSERT_EQ(scene.BuildDrawList()[0].prim_id, 999);
+
+    // Reject corrupt/truncated blob cleanly without mutating current scene
+    EXPECT_FALSE(scene.RestoreSceneState(std::span<const uint8_t>(snap.data(), 10)));
+    EXPECT_EQ(scene.BuildDrawList()[0].prim_id, 999);
+
+    // Restore valid snapshot -> stale prim 999 MUST vanish; saved scene & text MUST return!
+    scene.ClearRedrawFlag();
+    ASSERT_TRUE(scene.RestoreSceneState(snap));
+    EXPECT_TRUE(scene.NeedsRedraw());
+    EXPECT_FLOAT_EQ(scene.Camera().x, 25.0F);
+    EXPECT_FLOAT_EQ(scene.Camera().y, -15.0F);
+    EXPECT_FLOAT_EQ(scene.Camera().z, 40.0F);
+    EXPECT_TRUE(scene.SnowLayer(0).active);
+
+    const TextBuffer* restored_tb = scene.Text().GetBuffer(0);
+    ASSERT_NE(restored_tb, nullptr);
+    EXPECT_EQ(restored_tb->raw_utf8, "星辰恋曲的白色永恒");
+    EXPECT_EQ(restored_tb->width, 800);
+
+    const auto restored_cmds = scene.BuildDrawList();
+    for (const auto& c : restored_cmds) {
+        EXPECT_NE(c.prim_id, 999);
+    }
+    if (bs_pak) {
+        ASSERT_EQ(restored_cmds.size(), 4U);  // tile 12, body 15, parts overlay 3, text 20
+        EXPECT_EQ(restored_cmds[0].prim_id, 12);
+        EXPECT_EQ(restored_cmds[1].prim_id, 15);
+        EXPECT_EQ(restored_cmds[1].kind, PrimKind::kSprite);
+        EXPECT_EQ(restored_cmds[2].kind, PrimKind::kParts);
+        EXPECT_EQ(restored_cmds[2].frame_index, 1);
+        EXPECT_EQ(restored_cmds[3].prim_id, 20);
+    } else {
+        ASSERT_EQ(restored_cmds.size(), 2U);  // tile 12, text 20
+    }
+    scene.SetVfs(nullptr);
 }
 
 }  // namespace

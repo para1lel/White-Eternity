@@ -249,8 +249,10 @@ class IRenderBackend {
                          int32_t p6, int32_t p7) = 0;
     virtual void LipSync(int32_t p0, int32_t p1) = 0;
 
-    // Thumbnail capture for SaveCreate + Window/Cursor hooks
+    // Thumbnail capture for SaveCreate, SceneState snapshot for Save/Load, and Window/Cursor hooks
     [[nodiscard]] virtual SaveThumbnail CaptureThumbnail(uint32_t w, uint32_t h) = 0;
+    [[nodiscard]] virtual std::vector<uint8_t> SerializeSceneState() const { return {}; }
+    virtual bool RestoreSceneState(std::span<const uint8_t> /*blob*/) { return true; }
     virtual void CursorChange(int32_t cursor_id) = 0;
     virtual void CursorMove(int32_t x, int32_t y, int32_t mode) = 0;
     virtual void CursorShow(bool show) = 0;

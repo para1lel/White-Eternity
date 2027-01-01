@@ -54,7 +54,7 @@ fun SetupScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = "星辰恋曲的白色永恒 FHD",
+            text = BuildConfig.EDITION_TITLE,
             color = Color.White,
             fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
@@ -77,7 +77,7 @@ fun SetupScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 PackStatusRow(
-                    title = "图像与视频资源包 (com.whiteeternity.assets.graphics)",
+                    title = "图像与视频资源包 (${BuildConfig.PKG_GRAPHICS})",
                     ready = status.graphicsReady,
                     detail =
                         when {
@@ -89,7 +89,7 @@ fun SetupScreen(
                     missColor = missColor,
                 )
                 PackStatusRow(
-                    title = "音频与语音资源包 (com.whiteeternity.assets.audio)",
+                    title = "音频与语音资源包 (${BuildConfig.PKG_AUDIO})",
                     ready = status.audioReady,
                     detail =
                         when {

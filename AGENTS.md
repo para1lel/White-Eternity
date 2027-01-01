@@ -1,7 +1,7 @@
 # AGENTS.md — White Eternity FHD Android Port
 
 ## Hard Rules
-- **Source game directory** `/home/dwchen/下载/White-Eternity/本体` is **STRICTLY READ-ONLY**. Never modify it, and NEVER commit any game assets (`*.bin`, `*.pak`, `*.hcb`, `*.mp4`, `*.wmv`, `*.ttf`, `*.apk`, `build_assets/`, `*.keystore`) to Git.
+- **Source game directories** `/home/dwchen/下载/White-Eternity/本体` (Base) and `/home/dwchen/下载/White-Eternity/FD` (Finale FD) are **STRICTLY READ-ONLY**. Never modify them, and NEVER commit any game assets (`*.bin`, `*.pak`, `*.hcb`, `*.mp4`, `*.wmv`, `*.ttf`, `*.apk`, `build_assets/`, `build_assets_fd/`, `*.keystore`) to Git.
 - Always run build/test/lint commands inside `nix develop` (from repo root). Do **not** assume `/lib64/ld-linux-x86-64.so.2` (`nix-ld` is absent on this NixOS host; `flake.nix` injects `android.aapt2FromMavenOverride` via `GRADLE_OPTS`).
 
 ## Repository Modules
@@ -9,9 +9,9 @@
   - `we_core` (platform-agnostic static lib; compiles & tests on Linux x86_64 host with zero Android deps).
   - `white_eternity` (`libwhite_eternity.so`, Android NDK r29 `29.0.14206865`, CMake `3.31.6`, Prefab `game-activity` + `games-frame-pacing` + `oboe`, 16 KiB ELF alignment).
   - `native/include/we/` — Shared contracts (`types.h`, `wepk.h`, `vfs.h`, `engine_api.h`).
-- `app/` — Main/Incremental APK (`com.whiteeternity.game`, ~30 MiB). Holds C++20 `.so`, Kotlin/Compose UI, `tables/snow_sjis_to_chs.json`, build-staged `LXGWWenKai-Regular.ttf` (from `$LXGW_WENKAI_FONT_DIR`), `patch/WhiteEternity.hcb`, and uncompressed `patch/patch.pak` (`noCompress += ["pak"]`).
-- `assets-graphics/` — Companion data-only APK (`com.whiteeternity.assets.graphics`, `hasCode="false"`, `<= 1.88 GiB`, uncompressed `paks/graph_*.pak` + `video/*.mp4`).
-- `assets-audio/` — Companion data-only APK (`com.whiteeternity.assets.audio`, `hasCode="false"`, `<= 1.88 GiB`, uncompressed `paks/audio_*.pak`).
+- `app/` — Main/Incremental APK (`base`: `com.whiteeternity.game`, `fd`: `com.whiteeternity.fd.game`, ~30 MiB). Holds C++20 `.so`, Kotlin/Compose UI, edition JSON tables, build-staged `LXGWWenKai-Regular.ttf`, edition `.hcb`, and uncompressed `patch/patch.pak`.
+- `assets-graphics/` — Companion data-only APK (`base`: `com.whiteeternity.assets.graphics`, `fd`: `com.whiteeternity.fd.assets.graphics`, `hasCode="false"`, `<= 1.88 GiB`).
+- `assets-audio/` — Companion data-only APK (`base`: `com.whiteeternity.assets.audio`, `fd`: `com.whiteeternity.fd.assets.audio`, `hasCode="false"`, `<= 1.88 GiB`).
 - `tools/` — Asset packer (`tools/packer/`) & Chinese UI localization generator (`tools/l10n/`).
 
 ## Build, Test & Static Check Commands (inside `nix develop`)
@@ -27,9 +27,10 @@ cmake --build build-host && ctest --test-dir build-host --output-on-failure
 clang-format -i $(find native/include native/src native/tests -name '*.h' -o -name '*.cpp')
 ./gradlew ktlintCheck
 
-# 4. Build Android APKs (Debug or v2+v3 signed Release using ~/.config/white-eternity/keystore.properties)
-./gradlew :app:assembleDebug :assets-graphics:assembleDebug :assets-audio:assembleDebug
-./gradlew :app:assembleRelease :assets-graphics:assembleRelease :assets-audio:assembleRelease
+# 4. Build Android APKs by edition flavor (`base` or `fd`, v2+v3 signed Release)
+./gradlew :app:assembleBaseRelease :app:assembleFdRelease
+./gradlew --no-parallel :assets-graphics:assembleBaseRelease :assets-audio:assembleBaseRelease
+./gradlew --no-parallel :assets-graphics:assembleFdRelease :assets-audio:assembleFdRelease
 ```
 
 ## Release Signing & Overwrite Updates
@@ -51,7 +52,7 @@ clang-format -i $(find native/include native/src native/tests -name '*.h' -o -na
   # ... adb install / instrumented tests ...
   adb emu kill
   ```
-- Physical Xiaomi USB: systemd `70-uaccess.rules` already grants ADB access (no NixOS udev edit needed). Enable *USB debugging*, *Install via USB*, and *USB debugging (Security settings)* on phone.
+- Physical Xiaomi USB / Wireless ADB: systemd `70-uaccess.rules` already grants USB ADB access (no NixOS udev edit needed). Enable *USB debugging*, *Install via USB*, and *USB debugging (Security settings)* on phone; for Wireless ADB (`adb pair <ip>:<pair_port> <code> && adb connect <ip>:<port>`), ensure Wi-Fi has no AP client isolation (e.g. phone hotspot or home router).
 
 ## Project Skills (`.agents/skills/`)
 - `fvp-engine` — HCB opcodes, syscalls, CP932/snow remap, NVSG & `save.bin` exact layout.

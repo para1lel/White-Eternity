@@ -45,7 +45,11 @@ class VideoPlayerBridge(
     ): Boolean {
         synchronized(lock) {
             stopPlayerLocked()
-            val afd = assetMount.openVideoAssetFd(mp4AssetName) ?: return false
+            val afd = assetMount.openVideoAssetFd(mp4AssetName)
+            if (afd == null) {
+                Log.i(TAG, "VideoPlayerBridge: $mp4AssetName not present; skipping")
+                return false
+            }
             return try {
                 val mp = MediaPlayer()
                 mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)

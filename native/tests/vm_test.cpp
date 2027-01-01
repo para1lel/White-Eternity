@@ -135,6 +135,11 @@ class MockRenderBackend final : public IRenderBackend {
     SaveThumbnail CaptureThumbnail(uint32_t w, uint32_t h) override {
         return SaveThumbnail{w, h, std::vector<uint8_t>(w * h * 4, 255)};
     }
+    std::vector<uint8_t> SerializeSceneState() const override { return serialized_scene; }
+    bool RestoreSceneState(std::span<const uint8_t> blob) override {
+        restored_scene.assign(blob.begin(), blob.end());
+        return true;
+    }
     void CursorChange(int32_t) override {}
     void CursorMove(int32_t, int32_t, int32_t) override {}
     void CursorShow(bool) override {}
@@ -158,6 +163,8 @@ class MockRenderBackend final : public IRenderBackend {
     int32_t last_motion_alpha_dur = 0;
     int32_t last_prim_draw_id = -1;
     bool last_prim_draw_visible = true;
+    std::vector<uint8_t> serialized_scene;
+    std::vector<uint8_t> restored_scene;
 };
 
 class MockAudioBackend final : public IAudioBackend {
@@ -442,6 +449,58 @@ TEST(FvpVmTest, RealWhiteEternityHcbBootToTitleDryRun) {
     EXPECT_EQ(vm.GlobalSave().save_thumb_height, 90);
     EXPECT_GE(render.gaiji_loads.size(), 12u);
     EXPECT_EQ(render.gaiji_loads.size() % 12u, 0u);
+    EXPECT_GT(render.graph_loads.size(), 5u);
+}
+
+TEST(FvpVmTest, RealFdAstralAirFinaleHcbBootToTitleDryRun) {
+    const std::string real_hcb = "/home/dwchen/下载/White-Eternity/FD/AstralAirFinale.hcb";
+    if (!std::filesystem::exists(real_hcb)) {
+        GTEST_SKIP() << "FD AstralAirFinale.hcb not present at " << real_hcb;
+    }
+
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::LoadFromFile(real_hcb, prog), StatusCode::kOk);
+    EXPECT_EQ(prog.entry_point, 0x059612u);
+    EXPECT_EQ(prog.volatile_global_count, 1935u);
+    EXPECT_EQ(prog.non_volatile_global_count, 2813u);
+    EXPECT_EQ(prog.game_mode, 14u);
+    EXPECT_EQ(prog.width, kVirtualWidth);
+    EXPECT_EQ(prog.height, kVirtualHeight);
+    EXPECT_EQ(prog.syscalls.size(), 148u);
+    EXPECT_EQ(TextDecoder::DecodeCp932ToUtf8(prog.title_cp932),
+              "星辰恋曲的白色永恒 FHD Finale -白き星の夢-");
+
+    MockRenderBackend render;
+    MockAudioBackend audio;
+    MockVideoBackend video;
+    MockInputBackend input;
+    TextDecoder decoder;
+
+    FvpVm vm(&prog,
+             VmBackends{
+                 .render = &render,
+                 .audio = &audio,
+                 .video = &video,
+                 .input = &input,
+             },
+             &decoder);
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+    EXPECT_EQ(vm.GlobalSave().non_volatile_globals.size(), 2813u);
+
+    for (int frame = 0; frame < 120; ++frame) {
+        input.down = (frame >= 15 && frame % 10 == 0) ? InputBitMask(InputBit::kMouseLeft) : 0u;
+        input.state = input.down;
+        ASSERT_TRUE(vm.StepFrame(50, 200000))
+            << "FD VM stopped early at frame " << frame << ": " << vm.LastError();
+    }
+
+    EXPECT_EQ(vm.Stats().unknown_opcodes, 0u);
+    EXPECT_EQ(vm.Stats().unhandled_syscalls, 0u);
+    EXPECT_GT(vm.Stats().instructions_executed, 5000u);
+    EXPECT_GT(vm.Stats().syscalls_executed, 50u);
+    EXPECT_EQ(vm.GlobalSave().save_thumb_width, 160);
+    EXPECT_EQ(vm.GlobalSave().save_thumb_height, 90);
+    EXPECT_GE(render.gaiji_loads.size(), 12u);
     EXPECT_GT(render.graph_loads.size(), 5u);
 }
 
@@ -803,7 +862,9 @@ TEST(FvpVmTest, SaveCreateThreadNextWriteDataAndLoadResumesWithTempTrue) {
     ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
 
     MemSaveBackend mem_save;
-    FvpVm vm(&prog, VmBackends{.save = &mem_save});
+    MockRenderBackend mock_render;
+    mock_render.serialized_scene = {0x57, 0x45, 0x53, 0x43, 0x42};
+    FvpVm vm(&prog, VmBackends{.render = &mock_render, .save = &mem_save});
     ASSERT_EQ(vm.Reset(), StatusCode::kOk);
 
     // Frame 1: checks missing slot 1, sets G[10]=77, stages SaveCreate(0/2/3)+ThreadNext.
@@ -815,6 +876,7 @@ TEST(FvpVmTest, SaveCreateThreadNextWriteDataAndLoadResumesWithTempTrue) {
     // Frame 2: live branch writes slot 1, queries SaveData(1/4/6/7..12), then calls Load(1).
     ASSERT_TRUE(vm.StepFrame(16));
     EXPECT_TRUE(mem_save.SlotExists(1));
+    EXPECT_EQ(mock_render.restored_scene, mock_render.serialized_scene);
     // Note: Load(1) restored volatile globals back to Day 1 snapshot (G[10]==77), so also verify
     // SaveData directly from disk via a second fresh VM or by inspecting before Load.
     EXPECT_EQ(vm.GetGlobalInt(10), 77);  // Restored from Day 1 snapshot, NOT 120!

@@ -6,8 +6,8 @@
         android:required="true" />
 
     <queries>
-        <package android:name="com.whiteeternity.assets.graphics" />
-        <package android:name="com.whiteeternity.assets.audio" />
+        <package android:name="${pkgGraphics}" />
+        <package android:name="${pkgAudio}" />
     </queries>
 
     <application

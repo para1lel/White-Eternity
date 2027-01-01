@@ -196,6 +196,10 @@ class TextRenderer {
     [[nodiscard]] const TextBuffer* GetBuffer(int32_t slot) const noexcept;
     [[nodiscard]] const GlyphAtlas& Atlas() const noexcept { return atlas_; }
 
+    // Snapshot restore helpers (keep loaded FreeType font and gaiji registry intact).
+    void ResetForRestore();
+    void RestoreBufferState(int32_t slot, const TextBuffer& saved);
+
    private:
     GlyphAtlas atlas_;
     std::array<TextBuffer, kMaxTextBuffers> buffers_;

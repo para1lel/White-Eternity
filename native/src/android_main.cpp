@@ -147,6 +147,9 @@ struct NativeRuntime {
     std::atomic<bool> wake_requested{true};
     int32_t mounted_pack_count = 0;
     bool assets_bootstrapped = false;
+    std::string hcb_asset_path = "patch/WhiteEternity.hcb";
+    std::string snow_table_path = "tables/snow_sjis_to_chs.json";
+    std::string l10n_table_path = "tables/l10n_strings.json";
 
     void WakeLooper() noexcept {
         wake_requested.store(true);
@@ -275,20 +278,30 @@ void BootstrapGameFromAssets(android_app* app) {
         return;
     }
 
+    std::string hcb_path;
+    std::string snow_path;
+    std::string l10n_path;
+    {
+        std::scoped_lock lock(rt.mutex);
+        hcb_path = rt.hcb_asset_path;
+        snow_path = rt.snow_table_path;
+        l10n_path = rt.l10n_table_path;
+    }
+
     AAssetManager* mgr = app->activity->assetManager;
     std::vector<uint8_t> hcb_bytes;
     std::vector<uint8_t> snow_bytes;
     std::vector<uint8_t> l10n_bytes;
     std::vector<uint8_t> font_bytes;
 
-    const bool has_hcb = ReadAndroidAsset(mgr, "patch/WhiteEternity.hcb", hcb_bytes);
-    (void)ReadAndroidAsset(mgr, "tables/snow_sjis_to_chs.json", snow_bytes);
-    (void)ReadAndroidAsset(mgr, "tables/l10n_strings.json", l10n_bytes);
+    const bool has_hcb = ReadAndroidAsset(mgr, hcb_path.c_str(), hcb_bytes);
+    (void)ReadAndroidAsset(mgr, snow_path.c_str(), snow_bytes);
+    (void)ReadAndroidAsset(mgr, l10n_path.c_str(), l10n_bytes);
     (void)ReadAndroidAsset(mgr, "fonts/LXGWWenKai-Regular.ttf", font_bytes);
 
     if (!has_hcb) {
-        __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "patch/WhiteEternity.hcb absent in APK; running idle engine mode");
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "%s absent in APK; running idle engine mode",
+                            hcb_path.c_str());
         (void)rt.engine.Initialize();
         rt.assets_bootstrapped = true;
         return;
@@ -307,13 +320,13 @@ void BootstrapGameFromAssets(android_app* app) {
     });
 
     if (st == we::StatusCode::kOk) {
-        __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                            "WhiteEternity VM booted: hcb=%zu B, snow=%zu, l10n=%zu, font=%s, "
-                            "packs=%d",
-                            hcb_bytes.size(), rt.engine.TextDecoder().SnowMapSize(),
-                            rt.engine.TextDecoder().L10nOverrideCount(),
-                            rt.engine.Scene().Text().IsFontLoaded() ? "ok" : "missing",
-                            rt.mounted_pack_count);
+        __android_log_print(
+            ANDROID_LOG_INFO, kLogTag,
+            "WhiteEternity VM booted (%s): hcb=%zu B, snow=%zu, l10n=%zu, font=%s, "
+            "packs=%d",
+            hcb_path.c_str(), hcb_bytes.size(), rt.engine.TextDecoder().SnowMapSize(),
+            rt.engine.TextDecoder().L10nOverrideCount(),
+            rt.engine.Scene().Text().IsFontLoaded() ? "ok" : "missing", rt.mounted_pack_count);
     } else {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                             "Engine::InitializeFromBuffers failed (code=%d)", static_cast<int>(st));
@@ -517,9 +530,23 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
 extern "C" {
 
 JNIEXPORT void JNICALL Java_com_whiteeternity_game_MainActivity_nativeConfigureRuntime(
-    JNIEnv* env, jobject /*thiz*/, jstring saves_dir_j, jobject video_bridge_obj) {
+    JNIEnv* env, jobject /*thiz*/, jstring saves_dir_j, jstring hcb_path_j, jstring snow_path_j,
+    jstring l10n_path_j, jobject video_bridge_obj) {
     auto& rt = GetRuntime();
     std::scoped_lock lock(rt.mutex);
+
+    auto copy_jstring = [env](jstring src, std::string& dst) {
+        if (src == nullptr) {
+            return;
+        }
+        const char* chars = env->GetStringUTFChars(src, nullptr);
+        if (chars != nullptr) {
+            if (chars[0] != '\0') {
+                dst.assign(chars);
+            }
+            env->ReleaseStringUTFChars(src, chars);
+        }
+    };
 
     if (saves_dir_j != nullptr) {
         const char* chars = env->GetStringUTFChars(saves_dir_j, nullptr);
@@ -528,6 +555,9 @@ JNIEXPORT void JNICALL Java_com_whiteeternity_game_MainActivity_nativeConfigureR
             env->ReleaseStringUTFChars(saves_dir_j, chars);
         }
     }
+    copy_jstring(hcb_path_j, rt.hcb_asset_path);
+    copy_jstring(snow_path_j, rt.snow_table_path);
+    copy_jstring(l10n_path_j, rt.l10n_table_path);
 
     rt.jni_video.Clear(env);
     if (video_bridge_obj != nullptr) {

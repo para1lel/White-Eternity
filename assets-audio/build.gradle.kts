@@ -20,12 +20,26 @@ android {
     namespace = "com.whiteeternity.assets.audio"
     compileSdk = 35
 
+    flavorDimensions += "edition"
+
     defaultConfig {
-        applicationId = "com.whiteeternity.assets.audio"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+    }
+
+    productFlavors {
+        create("base") {
+            dimension = "edition"
+            applicationId = "com.whiteeternity.assets.audio"
+            resValue("string", "asset_pack_audio_label", "白色永恒 音频与语音资源包")
+        }
+        create("fd") {
+            dimension = "edition"
+            applicationId = "com.whiteeternity.fd.assets.audio"
+            resValue("string", "asset_pack_audio_label", "白色永恒 Finale 音频与语音资源包")
+        }
     }
 
     signingConfigs {
@@ -65,8 +79,14 @@ android {
     }
 
     sourceSets {
-        getByName("main") {
+        getByName("base") {
             val stagedDir = rootProject.file("build_assets/audio")
+            if (stagedDir.isDirectory) {
+                assets.srcDir(stagedDir)
+            }
+        }
+        getByName("fd") {
+            val stagedDir = rootProject.file("build_assets_fd/audio")
             if (stagedDir.isDirectory) {
                 assets.srcDir(stagedDir)
             }

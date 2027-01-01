@@ -29,7 +29,7 @@ fi
 echo "==> [4/5] ktlint check"
 ktlint "app/src/**/*.kt" "*.gradle.kts" "app/*.gradle.kts" "assets-graphics/*.gradle.kts" "assets-audio/*.gradle.kts"
 
-echo "==> [5/5] Android Gradle lintDebug"
-./gradlew :app:lintDebug
+echo "==> [5/5] Android Gradle lintBaseDebug & lintFdDebug"
+./gradlew :app:lintBaseDebug :app:lintFdDebug
 
 echo "ALL CHECKS PASSED."

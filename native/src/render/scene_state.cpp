@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <numbers>
 
 #include "we/render/gles_renderer.h"
@@ -11,6 +13,96 @@ namespace we {
 namespace {
 
 constexpr int kMaxHierarchyDepth = 32;
+constexpr char kSceneSnapMagic[4] = {'W', 'E', 'S', 'C'};
+constexpr uint32_t kSceneSnapVersion = 1U;
+
+class BinaryWriter {
+   public:
+    void WriteBytes(const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        buf_.insert(buf_.end(), p, p + n);
+    }
+    template <typename T>
+    void WritePod(const T& val) {
+        WriteBytes(&val, sizeof(T));
+    }
+    void WriteBool(bool v) { WritePod<uint8_t>(v ? uint8_t{1} : uint8_t{0}); }
+    void WriteString(std::string_view s) {
+        WritePod<uint32_t>(static_cast<uint32_t>(s.size()));
+        if (!s.empty()) {
+            WriteBytes(s.data(), s.size());
+        }
+    }
+    void WriteMotion(const MotionChannel& m) {
+        WriteBool(m.active);
+        WritePod(m.from_a);
+        WritePod(m.to_a);
+        WritePod(m.from_b);
+        WritePod(m.to_b);
+        WritePod(m.elapsed_ms);
+        WritePod(m.duration_ms);
+        WritePod(m.ease);
+        WritePod(m.loop);
+    }
+    [[nodiscard]] std::vector<uint8_t> Take() && noexcept { return std::move(buf_); }
+
+   private:
+    std::vector<uint8_t> buf_;
+};
+
+class BinaryReader {
+   public:
+    explicit BinaryReader(std::span<const uint8_t> data) noexcept : data_(data) {}
+
+    bool ReadBytes(void* dst, size_t n) noexcept {
+        if (n > data_.size() - pos_) {
+            return false;
+        }
+        if (n > 0) {
+            std::memcpy(dst, data_.data() + pos_, n);
+            pos_ += n;
+        }
+        return true;
+    }
+    template <typename T>
+    bool ReadPod(T& out) noexcept {
+        return ReadBytes(&out, sizeof(T));
+    }
+    bool ReadBool(bool& out) noexcept {
+        uint8_t b = 0;
+        if (!ReadPod(b)) {
+            return false;
+        }
+        out = (b != 0U);
+        return true;
+    }
+    bool ReadString(std::string& out, size_t max_len = 65536U) {
+        uint32_t len = 0;
+        if (!ReadPod(len) || len > max_len || len > data_.size() - pos_) {
+            return false;
+        }
+        out.resize(len);
+        return ReadBytes(out.data(), len);
+    }
+    bool ReadMotion(MotionChannel& m) noexcept {
+        return ReadBool(m.active) && ReadPod(m.from_a) && ReadPod(m.to_a) && ReadPod(m.from_b) &&
+               ReadPod(m.to_b) && ReadPod(m.elapsed_ms) && ReadPod(m.duration_ms) &&
+               ReadPod(m.ease) && ReadPod(m.loop);
+    }
+
+   private:
+    std::span<const uint8_t> data_;
+    size_t pos_ = 0;
+};
+
+bool IsPrimitiveNonDefault(const Primitive& p) noexcept {
+    return p.kind != PrimKind::kNull || !p.visible || p.hit_enabled || p.motion_paused ||
+           p.parent_id != -1 || !p.children.empty() || p.slot_id != -1 || p.x != 0 || p.y != 0 ||
+           p.w != 0 || p.h != 0 || p.u != 0 || p.v != 0 || p.ox != 0 || p.oy != 0 || p.z != 0 ||
+           p.rot_deg10 != 0 || p.scale_x_1000 != 1000 || p.scale_y_1000 != 1000 || p.alpha != 255 ||
+           p.blend != BlendMode::kNormal || p.motion_alpha.active || p.motion_move.active ||
+           p.motion_rot.active || p.motion_scale.active || p.motion_z.active || p.anim_active;
+}
 
 uint32_t XorShift32(uint32_t& state) noexcept {
     uint32_t x = state;
@@ -354,26 +446,9 @@ void SceneState::GraphRgb(int32_t slot, int32_t r, int32_t g, int32_t b) {
     dirty_ = true;
 }
 
-void SceneState::SyncPartsToGraphSlot(const PartsSlot& ps) {
-    if (ps.target_graph_slot < 0) {
-        return;
-    }
-    auto& gs = graphs_[ps.target_graph_slot];
-    gs.canonical_key = ps.canonical_key;
-    gs.r = ps.r;
-    gs.g = ps.g;
-    gs.b = ps.b;
-    gs.image = ps.current_image;
-}
-
 void SceneState::PartsLoad(int32_t slot, std::string_view raw_cp932_path) {
     if (raw_cp932_path.empty()) {
-        if (auto it = parts_.find(slot); it != parts_.end()) {
-            if (it->second.target_graph_slot >= 0) {
-                graphs_.erase(it->second.target_graph_slot);
-            }
-            parts_.erase(it);
-        }
+        parts_.erase(slot);
         dirty_ = true;
         return;
     }
@@ -389,16 +464,15 @@ void SceneState::PartsLoad(int32_t slot, std::string_view raw_cp932_path) {
     ps.prev_image.reset();
     ps.current_image =
         (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
-    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
 void SceneState::PartsAssign(int32_t parts_slot, int32_t graph_slot) {
-    // Verified WhiteEternity_FHD.exe 0x43b320: binds parts_slot (0..63) -> target graph_slot
-    // (0..4095) without touching prims_[parts_slot]!
+    // Verified WhiteEternity_FHD.exe 0x43b320 & 0x429700..0x429780: binds parts_slot (0..63) to
+    // composite ON TOP of graphs_[graph_slot] without touching prims_[parts_slot] or overwriting
+    // the base body image in graphs_[graph_slot].
     auto& ps = parts_[parts_slot];
     ps.target_graph_slot = graph_slot;
-    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -415,7 +489,6 @@ void SceneState::PartsSelect(int32_t parts_slot, int32_t frame_idx) {
         ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
                                                     static_cast<uint16_t>(ps.current_frame));
     }
-    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -424,7 +497,6 @@ void SceneState::PartsRgb(int32_t parts_slot, int32_t r, int32_t g, int32_t b) {
     ps.r = std::clamp(r, 0, 200);
     ps.g = std::clamp(g, 0, 200);
     ps.b = std::clamp(b, 0, 200);
-    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -450,7 +522,6 @@ void SceneState::PartsMotion(int32_t parts_slot, int32_t frame_idx, int32_t fade
         ps.motion_active = false;
         ps.prev_image.reset();
     }
-    SyncPartsToGraphSlot(ps);
     dirty_ = true;
 }
 
@@ -1393,7 +1464,59 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                     cmd.asset_key = gs->canonical_key;
                     cmd.image = gs->image;
                     finalize_z_projection();
+                    const RenderCommand body_cmd = cmd;
                     out.push_back(std::move(cmd));
+
+                    // Composite any PartsSlot assigned to this graph_slot ON TOP of the body sprite
+                    // at (parts_img->offset_x, parts_img->offset_y) per WhiteEternity_FHD.exe
+                    // 0x429700..0x429780.
+                    std::vector<std::pair<int32_t, const PartsSlot*>> attached_parts;
+                    for (const auto& [pslot_id, ps] : parts_) {
+                        if (ps.target_graph_slot == p.slot_id && ps.current_image &&
+                            !ps.current_image->Empty()) {
+                            attached_parts.emplace_back(pslot_id, &ps);
+                        }
+                    }
+                    std::ranges::sort(attached_parts, [](const auto& a, const auto& b) {
+                        return a.first < b.first;
+                    });
+                    for (const auto& [pslot_id, ps] : attached_parts) {
+                        const auto& pimg = *ps->current_image;
+                        const auto pox = static_cast<float>(pimg.offset_x);
+                        const auto poy = static_cast<float>(pimg.offset_y);
+                        RenderCommand overlay = body_cmd;
+                        overlay.kind = PrimKind::kParts;
+                        overlay.slot_id = pslot_id;
+                        overlay.frame_index = ps->current_frame;
+                        overlay.u = 0.0F;
+                        overlay.v = 0.0F;
+                        overlay.w = static_cast<float>(pimg.width);
+                        overlay.h = static_cast<float>(pimg.height);
+                        overlay.ox = body_cmd.ox - pox;
+                        overlay.oy = body_cmd.oy - poy;
+                        overlay.x = body_cmd.x + pox;
+                        overlay.y = body_cmd.y + poy;
+                        if (ps->r != 100 || ps->g != 100 || ps->b != 100) {
+                            overlay.tint_r = static_cast<float>(ps->r) / 100.0F;
+                            overlay.tint_g = static_cast<float>(ps->g) / 100.0F;
+                            overlay.tint_b = static_cast<float>(ps->b) / 100.0F;
+                        }
+                        overlay.asset_key = ps->canonical_key;
+                        overlay.image = ps->current_image;
+                        if (ps->motion_active && ps->prev_image && ps->motion_duration_ms > 0) {
+                            overlay.prev_frame_index = ps->prev_frame;
+                            overlay.prev_image = ps->prev_image;
+                            overlay.parts_blend =
+                                std::clamp(static_cast<float>(ps->motion_elapsed_ms) /
+                                               static_cast<float>(ps->motion_duration_ms),
+                                           0.0F, 1.0F);
+                        } else {
+                            overlay.prev_frame_index = -1;
+                            overlay.prev_image.reset();
+                            overlay.parts_blend = 1.0F;
+                        }
+                        out.push_back(std::move(overlay));
+                    }
                 }
             }
         } else if (p.kind == PrimKind::kParts) {
@@ -1425,7 +1548,59 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                                                      0.0F, 1.0F);
                     }
                     finalize_z_projection();
+                    const RenderCommand body_cmd = cmd;
                     out.push_back(std::move(cmd));
+
+                    // Composite any PartsSlot assigned to this graph_slot ON TOP of the body sprite
+                    // at (parts_img->offset_x, parts_img->offset_y) per WhiteEternity_FHD.exe
+                    // 0x429700..0x429780.
+                    std::vector<std::pair<int32_t, const PartsSlot*>> attached_parts;
+                    for (const auto& [pslot_id, ps] : parts_) {
+                        if (ps.target_graph_slot == p.slot_id && ps.current_image &&
+                            !ps.current_image->Empty()) {
+                            attached_parts.emplace_back(pslot_id, &ps);
+                        }
+                    }
+                    std::ranges::sort(attached_parts, [](const auto& a, const auto& b) {
+                        return a.first < b.first;
+                    });
+                    for (const auto& [pslot_id, ps] : attached_parts) {
+                        const auto& pimg = *ps->current_image;
+                        const auto pox = static_cast<float>(pimg.offset_x);
+                        const auto poy = static_cast<float>(pimg.offset_y);
+                        RenderCommand overlay = body_cmd;
+                        overlay.kind = PrimKind::kParts;
+                        overlay.slot_id = pslot_id;
+                        overlay.frame_index = ps->current_frame;
+                        overlay.u = 0.0F;
+                        overlay.v = 0.0F;
+                        overlay.w = static_cast<float>(pimg.width);
+                        overlay.h = static_cast<float>(pimg.height);
+                        overlay.ox = body_cmd.ox - pox;
+                        overlay.oy = body_cmd.oy - poy;
+                        overlay.x = body_cmd.x + pox;
+                        overlay.y = body_cmd.y + poy;
+                        if (ps->r != 100 || ps->g != 100 || ps->b != 100) {
+                            overlay.tint_r = static_cast<float>(ps->r) / 100.0F;
+                            overlay.tint_g = static_cast<float>(ps->g) / 100.0F;
+                            overlay.tint_b = static_cast<float>(ps->b) / 100.0F;
+                        }
+                        overlay.asset_key = ps->canonical_key;
+                        overlay.image = ps->current_image;
+                        if (ps->motion_active && ps->prev_image && ps->motion_duration_ms > 0) {
+                            overlay.prev_frame_index = ps->prev_frame;
+                            overlay.prev_image = ps->prev_image;
+                            overlay.parts_blend =
+                                std::clamp(static_cast<float>(ps->motion_elapsed_ms) /
+                                               static_cast<float>(ps->motion_duration_ms),
+                                           0.0F, 1.0F);
+                        } else {
+                            overlay.prev_frame_index = -1;
+                            overlay.prev_image.reset();
+                            overlay.parts_blend = 1.0F;
+                        }
+                        out.push_back(std::move(overlay));
+                    }
                 }
             }
         } else if (p.kind == PrimKind::kTile) {
@@ -1557,6 +1732,473 @@ SaveThumbnail SceneState::CaptureThumbnail(uint32_t w, uint32_t h) {
         }
     }
     return thumb;
+}
+
+std::vector<uint8_t> SceneState::SerializeSceneState() const {
+    BinaryWriter w;
+    w.WriteBytes(kSceneSnapMagic, sizeof(kSceneSnapMagic));
+    w.WritePod<uint32_t>(kSceneSnapVersion);
+
+    // 1. Color palette (sorted for determinism)
+    std::vector<std::pair<int32_t, ColorRgba>> pal_sorted(palette_.begin(), palette_.end());
+    std::ranges::sort(pal_sorted, [](const auto& a, const auto& b) { return a.first < b.first; });
+    w.WritePod<uint32_t>(static_cast<uint32_t>(pal_sorted.size()));
+    for (const auto& [id, c] : pal_sorted) {
+        w.WritePod(id);
+        w.WritePod(c.r);
+        w.WritePod(c.g);
+        w.WritePod(c.b);
+        w.WritePod(c.a);
+    }
+
+    // 2. Loaded graph slots
+    std::vector<int32_t> g_keys;
+    g_keys.reserve(graphs_.size());
+    for (const auto& [slot, gs] : graphs_) {
+        if (!gs.canonical_key.empty() || gs.r != 100 || gs.g != 100 || gs.b != 100) {
+            g_keys.push_back(slot);
+        }
+    }
+    std::ranges::sort(g_keys);
+    w.WritePod<uint32_t>(static_cast<uint32_t>(g_keys.size()));
+    for (int32_t slot : g_keys) {
+        const auto& gs = graphs_.at(slot);
+        w.WritePod(slot);
+        w.WriteString(gs.canonical_key);
+        w.WritePod(gs.r);
+        w.WritePod(gs.g);
+        w.WritePod(gs.b);
+    }
+
+    // 3. Loaded parts slots
+    std::vector<int32_t> p_keys;
+    p_keys.reserve(parts_.size());
+    for (const auto& [slot, ps] : parts_) {
+        if (!ps.canonical_key.empty() || ps.target_graph_slot >= 0) {
+            p_keys.push_back(slot);
+        }
+    }
+    std::ranges::sort(p_keys);
+    w.WritePod<uint32_t>(static_cast<uint32_t>(p_keys.size()));
+    for (int32_t slot : p_keys) {
+        const auto& ps = parts_.at(slot);
+        w.WritePod(slot);
+        w.WriteString(ps.canonical_key);
+        w.WritePod(ps.target_graph_slot);
+        w.WritePod(ps.current_frame);
+        w.WritePod(ps.prev_frame);
+        w.WritePod(ps.r);
+        w.WritePod(ps.g);
+        w.WritePod(ps.b);
+        w.WriteBool(ps.motion_active);
+        w.WriteBool(ps.motion_paused);
+        w.WritePod(ps.motion_elapsed_ms);
+        w.WritePod(ps.motion_duration_ms);
+    }
+
+    // 4. Root primitive 0 + all non-default primitives [1..kMaxPrimitives-1]
+    const auto& root = prims_[0];
+    w.WriteBool(root.visible);
+    w.WritePod(root.alpha);
+    w.WritePod(root.x);
+    w.WritePod(root.y);
+    w.WritePod<uint32_t>(static_cast<uint32_t>(root.children.size()));
+    for (int32_t child : root.children) {
+        w.WritePod(child);
+    }
+
+    std::vector<int32_t> active_prims;
+    for (size_t i = 1; i < prims_.size(); ++i) {
+        if (IsPrimitiveNonDefault(prims_[i])) {
+            active_prims.push_back(static_cast<int32_t>(i));
+        }
+    }
+    w.WritePod<uint32_t>(static_cast<uint32_t>(active_prims.size()));
+    for (int32_t id : active_prims) {
+        const auto& p = prims_[static_cast<size_t>(id)];
+        w.WritePod(id);
+        w.WritePod(static_cast<uint8_t>(p.kind));
+        w.WriteBool(p.visible);
+        w.WriteBool(p.hit_enabled);
+        w.WriteBool(p.motion_paused);
+        w.WritePod(p.parent_id);
+        w.WritePod(p.slot_id);
+        w.WritePod(p.x);
+        w.WritePod(p.y);
+        w.WritePod(p.w);
+        w.WritePod(p.h);
+        w.WritePod(p.u);
+        w.WritePod(p.v);
+        w.WritePod(p.ox);
+        w.WritePod(p.oy);
+        w.WritePod(p.z);
+        w.WritePod(p.rot_deg10);
+        w.WritePod(p.scale_x_1000);
+        w.WritePod(p.scale_y_1000);
+        w.WritePod(p.alpha);
+        w.WritePod(static_cast<int32_t>(p.blend));
+        w.WritePod<uint32_t>(static_cast<uint32_t>(p.children.size()));
+        for (int32_t child : p.children) {
+            w.WritePod(child);
+        }
+        w.WriteMotion(p.motion_alpha);
+        w.WriteMotion(p.motion_move);
+        w.WriteMotion(p.motion_rot);
+        w.WriteMotion(p.motion_scale);
+        w.WriteMotion(p.motion_z);
+        w.WriteBool(p.anim_active);
+        w.WritePod(p.anim_param1);
+        w.WritePod(p.anim_param2);
+        w.WritePod(p.anim_param3);
+        w.WritePod(p.anim_elapsed_ms);
+    }
+
+    // 5. Virtual 3D camera
+    w.WritePod(camera_.x);
+    w.WritePod(camera_.y);
+    w.WritePod(camera_.z);
+    w.WriteBool(camera_.motion_active);
+    w.WriteBool(camera_.motion_paused);
+    w.WritePod(camera_.from_x);
+    w.WritePod(camera_.from_y);
+    w.WritePod(camera_.from_z);
+    w.WritePod(camera_.to_x);
+    w.WritePod(camera_.to_y);
+    w.WritePod(camera_.to_z);
+    w.WritePod(camera_.elapsed_ms);
+    w.WritePod(camera_.duration_ms);
+    w.WritePod(camera_.ease);
+
+    // 6. Snow particle layers
+    w.WritePod<uint32_t>(kMaxSnowLayers);
+    for (const auto& layer : snow_) {
+        w.WriteBool(layer.configured);
+        w.WriteBool(layer.active);
+        w.WriteBool(layer.stopping);
+        w.WritePod(layer.params);
+        w.WritePod(layer.layer_alpha);
+        w.WritePod(layer.fade_elapsed_ms);
+        w.WritePod(layer.fade_duration_ms);
+        w.WritePod(layer.time_sec);
+    }
+
+    // 7. Text buffers (slots 0..31)
+    std::vector<int32_t> active_texts;
+    for (int32_t slot = 0; std::cmp_less(slot, kMaxTextBuffers); ++slot) {
+        const TextBuffer* tb = text_.GetBuffer(slot);
+        if (tb != nullptr && (tb->width > 0 || tb->height > 0 || !tb->raw_utf8.empty())) {
+            active_texts.push_back(slot);
+        }
+    }
+    w.WritePod<uint32_t>(static_cast<uint32_t>(active_texts.size()));
+    for (int32_t slot : active_texts) {
+        const auto& tb = *text_.GetBuffer(slot);
+        w.WritePod(slot);
+        w.WritePod(tb.width);
+        w.WritePod(tb.height);
+        w.WritePod(tb.cursor_x);
+        w.WritePod(tb.cursor_y);
+        w.WritePod(tb.margin_left);
+        w.WritePod(tb.margin_right);
+        w.WritePod(tb.margin_top);
+        w.WritePod(tb.margin_bottom);
+        w.WritePod(tb.align);
+        w.WritePod(tb.fg_color_id);
+        w.WritePod(tb.outline_color_id);
+        w.WritePod(tb.shadow_color_id);
+        w.WritePod(tb.fg_color);
+        w.WritePod(tb.outline_color);
+        w.WritePod(tb.shadow_color);
+        w.WritePod(tb.main_px);
+        w.WritePod(tb.ruby_px);
+        w.WritePod(tb.outline_main_px);
+        w.WritePod(tb.outline_ruby_px);
+        w.WritePod(tb.shadow_dist_px);
+        w.WritePod(tb.char_space_px);
+        w.WritePod(tb.line_space_px);
+        w.WriteBool(tb.outline_enabled);
+        w.WriteBool(tb.shadow_enabled);
+        w.WritePod(tb.speed);
+        w.WriteBool(tb.paused);
+        w.WriteBool(tb.instant_skip);
+        w.WritePod(tb.revealed_progress);
+        std::vector<uint32_t> kinsoku_sorted(tb.kinsoku.begin(), tb.kinsoku.end());
+        std::ranges::sort(kinsoku_sorted);
+        w.WritePod<uint32_t>(static_cast<uint32_t>(kinsoku_sorted.size()));
+        for (uint32_t cp : kinsoku_sorted) {
+            w.WritePod(cp);
+        }
+        w.WriteString(tb.raw_utf8);
+    }
+
+    // 8. Cursor state
+    w.WritePod(cursor_id_);
+    w.WriteBool(cursor_visible_);
+
+    return std::move(w).Take();
+}
+
+bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
+    if (blob.empty()) {
+        return true;
+    }
+
+    BinaryReader r(blob);
+    char magic[4] = {};
+    uint32_t version = 0;
+    if (!r.ReadBytes(magic, sizeof(magic)) ||
+        std::memcmp(magic, kSceneSnapMagic, sizeof(kSceneSnapMagic)) != 0 || !r.ReadPod(version) ||
+        version != kSceneSnapVersion) {
+        return false;
+    }
+
+    // 1. Palette
+    uint32_t pal_count = 0;
+    if (!r.ReadPod(pal_count) || pal_count > 65536U) {
+        return false;
+    }
+    std::unordered_map<int32_t, ColorRgba> new_palette;
+    new_palette.reserve(pal_count);
+    for (uint32_t i = 0; i < pal_count; ++i) {
+        int32_t id = 0;
+        ColorRgba c{};
+        if (!r.ReadPod(id) || !r.ReadPod(c.r) || !r.ReadPod(c.g) || !r.ReadPod(c.b) ||
+            !r.ReadPod(c.a)) {
+            return false;
+        }
+        new_palette[id] = c;
+    }
+
+    // 2. Graph slots
+    uint32_t g_count = 0;
+    if (!r.ReadPod(g_count) || g_count > 65536U) {
+        return false;
+    }
+    std::unordered_map<int32_t, GraphSlot> new_graphs;
+    new_graphs.reserve(g_count);
+    for (uint32_t i = 0; i < g_count; ++i) {
+        int32_t slot = 0;
+        GraphSlot gs{};
+        if (!r.ReadPod(slot) || !r.ReadString(gs.canonical_key) || !r.ReadPod(gs.r) ||
+            !r.ReadPod(gs.g) || !r.ReadPod(gs.b)) {
+            return false;
+        }
+        new_graphs.emplace(slot, std::move(gs));
+    }
+
+    // 3. Parts slots
+    uint32_t p_count = 0;
+    if (!r.ReadPod(p_count) || p_count > 65536U) {
+        return false;
+    }
+    std::unordered_map<int32_t, PartsSlot> new_parts;
+    new_parts.reserve(p_count);
+    for (uint32_t i = 0; i < p_count; ++i) {
+        int32_t slot = 0;
+        PartsSlot ps{};
+        if (!r.ReadPod(slot) || !r.ReadString(ps.canonical_key) ||
+            !r.ReadPod(ps.target_graph_slot) || !r.ReadPod(ps.current_frame) ||
+            !r.ReadPod(ps.prev_frame) || !r.ReadPod(ps.r) || !r.ReadPod(ps.g) || !r.ReadPod(ps.b) ||
+            !r.ReadBool(ps.motion_active) || !r.ReadBool(ps.motion_paused) ||
+            !r.ReadPod(ps.motion_elapsed_ms) || !r.ReadPod(ps.motion_duration_ms)) {
+            return false;
+        }
+        new_parts.emplace(slot, std::move(ps));
+    }
+
+    // 4. Primitives
+    std::vector<Primitive> new_prims(kMaxPrimitives);
+    auto& root = new_prims[0];
+    root.kind = PrimKind::kGroup;
+    root.parent_id = -1;
+    uint32_t root_child_count = 0;
+    if (!r.ReadBool(root.visible) || !r.ReadPod(root.alpha) || !r.ReadPod(root.x) ||
+        !r.ReadPod(root.y) || !r.ReadPod(root_child_count) || root_child_count > kMaxPrimitives) {
+        return false;
+    }
+    root.children.reserve(root_child_count);
+    for (uint32_t i = 0; i < root_child_count; ++i) {
+        int32_t child = 0;
+        if (!r.ReadPod(child)) {
+            return false;
+        }
+        if (ValidPrim(child)) {
+            root.children.push_back(child);
+        }
+    }
+
+    uint32_t prim_count = 0;
+    if (!r.ReadPod(prim_count) || prim_count > kMaxPrimitives) {
+        return false;
+    }
+    for (uint32_t i = 0; i < prim_count; ++i) {
+        int32_t id = 0;
+        uint8_t kind_raw = 0;
+        int32_t blend_raw = 0;
+        uint32_t child_count = 0;
+        if (!r.ReadPod(id) || !ValidPrim(id)) {
+            return false;
+        }
+        auto& p = new_prims[static_cast<size_t>(id)];
+        if (!r.ReadPod(kind_raw) || !r.ReadBool(p.visible) || !r.ReadBool(p.hit_enabled) ||
+            !r.ReadBool(p.motion_paused) || !r.ReadPod(p.parent_id) || !r.ReadPod(p.slot_id) ||
+            !r.ReadPod(p.x) || !r.ReadPod(p.y) || !r.ReadPod(p.w) || !r.ReadPod(p.h) ||
+            !r.ReadPod(p.u) || !r.ReadPod(p.v) || !r.ReadPod(p.ox) || !r.ReadPod(p.oy) ||
+            !r.ReadPod(p.z) || !r.ReadPod(p.rot_deg10) || !r.ReadPod(p.scale_x_1000) ||
+            !r.ReadPod(p.scale_y_1000) || !r.ReadPod(p.alpha) || !r.ReadPod(blend_raw) ||
+            !r.ReadPod(child_count) || child_count > kMaxPrimitives) {
+            return false;
+        }
+        p.kind = (kind_raw <= static_cast<uint8_t>(PrimKind::kGroup))
+                     ? static_cast<PrimKind>(kind_raw)
+                     : PrimKind::kNull;
+        p.blend = (blend_raw == static_cast<int32_t>(BlendMode::kAdditive)) ? BlendMode::kAdditive
+                                                                            : BlendMode::kNormal;
+        if (p.parent_id != -1 && !ValidNode(p.parent_id)) {
+            p.parent_id = -1;
+        }
+        p.children.reserve(child_count);
+        for (uint32_t c = 0; c < child_count; ++c) {
+            int32_t child = 0;
+            if (!r.ReadPod(child)) {
+                return false;
+            }
+            if (ValidPrim(child)) {
+                p.children.push_back(child);
+            }
+        }
+        if (!r.ReadMotion(p.motion_alpha) || !r.ReadMotion(p.motion_move) ||
+            !r.ReadMotion(p.motion_rot) || !r.ReadMotion(p.motion_scale) ||
+            !r.ReadMotion(p.motion_z) || !r.ReadBool(p.anim_active) || !r.ReadPod(p.anim_param1) ||
+            !r.ReadPod(p.anim_param2) || !r.ReadPod(p.anim_param3) ||
+            !r.ReadPod(p.anim_elapsed_ms)) {
+            return false;
+        }
+    }
+
+    // 5. Camera
+    V3dCameraState new_cam{};
+    if (!r.ReadPod(new_cam.x) || !r.ReadPod(new_cam.y) || !r.ReadPod(new_cam.z) ||
+        !r.ReadBool(new_cam.motion_active) || !r.ReadBool(new_cam.motion_paused) ||
+        !r.ReadPod(new_cam.from_x) || !r.ReadPod(new_cam.from_y) || !r.ReadPod(new_cam.from_z) ||
+        !r.ReadPod(new_cam.to_x) || !r.ReadPod(new_cam.to_y) || !r.ReadPod(new_cam.to_z) ||
+        !r.ReadPod(new_cam.elapsed_ms) || !r.ReadPod(new_cam.duration_ms) ||
+        !r.ReadPod(new_cam.ease)) {
+        return false;
+    }
+
+    // 6. Snow layers
+    uint32_t snow_count = 0;
+    if (!r.ReadPod(snow_count) || snow_count > 16U) {
+        return false;
+    }
+    std::array<SnowLayerState, kMaxSnowLayers> new_snow{};
+    for (uint32_t i = 0; i < snow_count; ++i) {
+        SnowLayerState layer{};
+        if (!r.ReadBool(layer.configured) || !r.ReadBool(layer.active) ||
+            !r.ReadBool(layer.stopping) || !r.ReadPod(layer.params) ||
+            !r.ReadPod(layer.layer_alpha) || !r.ReadPod(layer.fade_elapsed_ms) ||
+            !r.ReadPod(layer.fade_duration_ms) || !r.ReadPod(layer.time_sec)) {
+            return false;
+        }
+        if (i < kMaxSnowLayers) {
+            new_snow[i] = std::move(layer);
+        }
+    }
+
+    // 7. Text buffers
+    uint32_t text_count = 0;
+    if (!r.ReadPod(text_count) || text_count > kMaxTextBuffers) {
+        return false;
+    }
+    std::vector<std::pair<int32_t, TextBuffer>> new_texts;
+    new_texts.reserve(text_count);
+    for (uint32_t i = 0; i < text_count; ++i) {
+        int32_t slot = 0;
+        TextBuffer tb{};
+        uint32_t k_count = 0;
+        if (!r.ReadPod(slot) || slot < 0 || !std::cmp_less(slot, kMaxTextBuffers) ||
+            !r.ReadPod(tb.width) || !r.ReadPod(tb.height) || !r.ReadPod(tb.cursor_x) ||
+            !r.ReadPod(tb.cursor_y) || !r.ReadPod(tb.margin_left) || !r.ReadPod(tb.margin_right) ||
+            !r.ReadPod(tb.margin_top) || !r.ReadPod(tb.margin_bottom) || !r.ReadPod(tb.align) ||
+            !r.ReadPod(tb.fg_color_id) || !r.ReadPod(tb.outline_color_id) ||
+            !r.ReadPod(tb.shadow_color_id) || !r.ReadPod(tb.fg_color) ||
+            !r.ReadPod(tb.outline_color) || !r.ReadPod(tb.shadow_color) || !r.ReadPod(tb.main_px) ||
+            !r.ReadPod(tb.ruby_px) || !r.ReadPod(tb.outline_main_px) ||
+            !r.ReadPod(tb.outline_ruby_px) || !r.ReadPod(tb.shadow_dist_px) ||
+            !r.ReadPod(tb.char_space_px) || !r.ReadPod(tb.line_space_px) ||
+            !r.ReadBool(tb.outline_enabled) || !r.ReadBool(tb.shadow_enabled) ||
+            !r.ReadPod(tb.speed) || !r.ReadBool(tb.paused) || !r.ReadBool(tb.instant_skip) ||
+            !r.ReadPod(tb.revealed_progress) || !r.ReadPod(k_count) || k_count > 4096U) {
+            return false;
+        }
+        tb.kinsoku.reserve(k_count);
+        for (uint32_t k = 0; k < k_count; ++k) {
+            uint32_t cp = 0;
+            if (!r.ReadPod(cp)) {
+                return false;
+            }
+            tb.kinsoku.insert(cp);
+        }
+        if (!r.ReadString(tb.raw_utf8)) {
+            return false;
+        }
+        new_texts.emplace_back(slot, std::move(tb));
+    }
+
+    // 8. Cursor state
+    int32_t new_cursor_id = 0;
+    bool new_cursor_visible = true;
+    if (!r.ReadPod(new_cursor_id) || !r.ReadBool(new_cursor_visible)) {
+        return false;
+    }
+
+    // Commit parsed snapshot atomically and rehydrate GPU/decoded resources from VFS.
+    palette_ = std::move(new_palette);
+    graphs_ = std::move(new_graphs);
+    parts_ = std::move(new_parts);
+    prims_ = std::move(new_prims);
+    camera_ = new_cam;
+    snow_ = std::move(new_snow);
+    dissolve_ = DissolveState{};
+    video_active_ = false;
+    cursor_id_ = new_cursor_id;
+    cursor_visible_ = new_cursor_visible;
+
+    if (vfs_ != nullptr) {
+        for (auto& [slot, gs] : graphs_) {
+            if (!gs.canonical_key.empty()) {
+                gs.image = image_cache_.GetOrDecode(*vfs_, gs.canonical_key, 0);
+            }
+        }
+        for (auto& [slot, ps] : parts_) {
+            if (!ps.canonical_key.empty()) {
+                ps.current_image = image_cache_.GetOrDecode(
+                    *vfs_, ps.canonical_key, static_cast<uint16_t>(ps.current_frame));
+                if (ps.motion_active) {
+                    ps.prev_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
+                                                             static_cast<uint16_t>(ps.prev_frame));
+                }
+            }
+        }
+    }
+
+    for (auto& layer : snow_) {
+        if (layer.configured || layer.active) {
+            InitSnowParticles(layer);
+        }
+    }
+
+    text_.ResetForRestore();
+    for (const auto& [id, c] : palette_) {
+        text_.SetPaletteColor(id, c);
+    }
+    for (const auto& [slot, tb] : new_texts) {
+        text_.RestoreBufferState(slot, tb);
+    }
+
+    dirty_ = true;
+    return true;
 }
 
 }  // namespace we

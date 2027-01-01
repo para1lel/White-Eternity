@@ -20,7 +20,13 @@ class MainActivity : GameActivity() {
             }
 
         val savesDir = File(filesDir, "saves").apply { mkdirs() }
-        nativeConfigureRuntime(savesDir.absolutePath, videoBridge)
+        nativeConfigureRuntime(
+            savesDir.absolutePath,
+            BuildConfig.HCB_ASSET_PATH,
+            BuildConfig.SNOW_TABLE_PATH,
+            BuildConfig.L10N_TABLE_PATH,
+            videoBridge,
+        )
 
         if (!nativeHasMountedPacks()) {
             for (mount in assetMount.openAllMounts()) {
@@ -74,6 +80,9 @@ class MainActivity : GameActivity() {
 
     private external fun nativeConfigureRuntime(
         savesDir: String,
+        hcbAssetPath: String,
+        snowTablePath: String,
+        l10nTablePath: String,
         videoBridge: VideoPlayerBridge,
     )
 

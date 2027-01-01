@@ -901,4 +901,39 @@ void TextRenderer::RasterizeSurface(TextBuffer& buf, uint32_t reveal_limit) {
     ++buf.surface_revision;
 }
 
+void TextRenderer::ResetForRestore() {
+    for (auto& buf : buffers_) {
+        const uint64_t next_rev = buf.surface_revision + 1U;
+        buf = TextBuffer{};
+        buf.surface_revision = next_rev;
+        buf.surface_dirty = true;
+    }
+    palette_.clear();
+}
+
+void TextRenderer::RestoreBufferState(int32_t slot, const TextBuffer& saved) {
+    if (!ValidSlot(slot)) {
+        return;
+    }
+    auto& buf = buffers_[static_cast<size_t>(slot)];
+    const uint64_t next_rev = buf.surface_revision + 1U;
+    buf = saved;
+    buf.layout.clear();
+    buf.rgba_surface.clear();
+    if (buf.width > 0 && buf.height > 0) {
+        buf.rgba_surface.assign(
+            static_cast<size_t>(buf.width) * static_cast<size_t>(buf.height) * 4U, 0);
+    }
+    if (!buf.raw_utf8.empty()) {
+        RebuildLayout(buf);
+    } else {
+        buf.total_reveal_steps = 0;
+    }
+    buf.revealed_progress =
+        std::clamp(saved.revealed_progress, 0.0F, static_cast<float>(buf.total_reveal_steps));
+    buf.last_rasterized_steps = UINT32_MAX;
+    buf.surface_dirty = true;
+    buf.surface_revision = next_rev;
+}
+
 }  // namespace we

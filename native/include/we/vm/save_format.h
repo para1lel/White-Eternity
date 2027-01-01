@@ -35,9 +35,19 @@ inline constexpr uint32_t kReadBitsetBytes =
 inline constexpr uint32_t kReadBitsetMaxOffset = kReadBitsetBytes * 8;
 inline constexpr uint32_t kSystemFlagsCount = 64;
 
-// Byte-exact representation of FVP global save.bin (1,065,347 bytes for WhiteEternity FHD).
+// Exact trailing size after the non-volatile globals prefix (N * 8 bytes):
+//   20 (window+thumb) + 1,048,576 (read bitset) + 256 (64 flags) + 4 (font_param) + 2 (len) + 9
+//   ("メイリオ\0") = 1,048,867 bytes.
+// Base WhiteEternity.hcb (nv=2060) -> 1,065,347 B; FD AstralAirFinale.hcb (nv=2813) -> 1,071,371 B.
+[[nodiscard]] constexpr size_t ExpectedGlobalSaveBytes(uint16_t nv_global_count,
+                                                       size_t font_name_bytes = 8) noexcept {
+    return static_cast<size_t>(nv_global_count) * 8u + 20u + kReadBitsetBytes +
+           (kSystemFlagsCount * 4u) + 4u + 2u + (font_name_bytes + 1u);
+}
+
+// Byte-exact representation of FVP global save.bin (dynamic nv_globals count from active .hcb).
 struct GlobalSaveData {
-    std::vector<RawFvpValue> non_volatile_globals;  // 2060 entries (G[1867..3926])
+    std::vector<RawFvpValue> non_volatile_globals;  // N entries (Base: 2060, FD: 2813)
     uint8_t fullscreen_flag = 0;
     uint8_t window_pos_valid = 0;
     int32_t window_x = 0;
@@ -51,7 +61,7 @@ struct GlobalSaveData {
     int32_t font_param = 40;
     std::string font_name_cp932;  // e.g. "\x83\x81\x83\x43\x83\x8a\x83\x49" ("メイリオ")
 
-    GlobalSaveData();
+    explicit GlobalSaveData(uint16_t nv_global_count = kNonVolatileGlobalCount);
 
     [[nodiscard]] bool IsTextRead(uint32_t hcb_offset) const noexcept;
     // Returns true if previously unread (matching TextPrint return semantics).
@@ -96,7 +106,8 @@ struct SlotSaveData {
     std::vector<RawFvpValue> volatile_globals;  // G[0..1866]
     std::vector<std::string> dyn_strings;       // Raw CP932 dynamic strings
     std::vector<SavedThreadState> threads;
-    std::vector<SavedArray> arrays;  // Dynamic FVP associative arrays (ValueTag::kArray)
+    std::vector<SavedArray> arrays;   // Dynamic FVP associative arrays (ValueTag::kArray)
+    std::vector<uint8_t> scene_blob;  // Serialized IRenderBackend scene snapshot (exe 0x43f2a7)
 };
 
 class SaveFormat {

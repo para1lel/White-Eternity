@@ -861,6 +861,7 @@ SlotSaveData FvpVm::CaptureSlotSnapshot(int32_t slot_id) const {
         snap.thumbnail = backends_.render->CaptureThumbnail(
             static_cast<uint32_t>(global_save_.save_thumb_width),
             static_cast<uint32_t>(global_save_.save_thumb_height));
+        snap.scene_blob = backends_.render->SerializeSceneState();
     }
     snap.threads.resize(kMaxThreads);
     for (uint32_t i = 0; i < kMaxThreads; ++i) {
@@ -909,7 +910,9 @@ StatusCode FvpVm::RestoreSlotSnapshot(const SlotSaveData& snap) {
             dst.pc = src.pc;
             dst.wait_ms = src.wait_ms;
             dst.waiting_dissolve = src.waiting_dissolve;
-            dst.temp = src.temp;
+            // Per WhiteEternity_FHD.exe 0x43f11c: restored active threads resume with
+            // temp = Bool(true) so post-ThreadNext checks trigger scene rebuild.
+            dst.temp = src.active ? MakeBool(true) : src.temp;
             dst.stack = src.stack;
             for (const SavedCallFrame& fr : src.frames) {
                 dst.frames.push_back(CallFrame{.return_pc = fr.return_pc,
@@ -918,6 +921,9 @@ StatusCode FvpVm::RestoreSlotSnapshot(const SlotSaveData& snap) {
                                                .local_count = fr.local_count});
             }
         }
+    }
+    if (backends_.render != nullptr && !snap.scene_blob.empty()) {
+        (void)backends_.render->RestoreSceneState(snap.scene_blob);
     }
     return StatusCode::kOk;
 }
