@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <issue id="GradleDependency" severity="informational" />
+    <issue id="NewerVersionAvailable" severity="informational" />
+    <issue id="MissingApplicationIcon" severity="warning" />
+    <issue id="DiscouragedApi" severity="warning" />
+    <issue id="LockedOrientationActivity" severity="informational" />
+</lint>

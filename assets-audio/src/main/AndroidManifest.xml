@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:allowBackup="false"
+        android:hasCode="false"
+        android:label="@string/asset_pack_audio_label">
+        <meta-data
+            android:name="we.asset_schema"
+            android:value="1" />
+    </application>
+</manifest>
