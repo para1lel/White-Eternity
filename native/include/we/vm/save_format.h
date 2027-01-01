@@ -108,6 +108,7 @@ struct SlotSaveData {
     std::vector<SavedThreadState> threads;
     std::vector<SavedArray> arrays;   // Dynamic FVP associative arrays (ValueTag::kArray)
     std::vector<uint8_t> scene_blob;  // Serialized IRenderBackend scene snapshot (exe 0x43f2a7)
+    std::vector<uint8_t> audio_blob;  // Optional serialized IAudioBackend snapshot (v1.0.3+, b/c)
 };
 
 class SaveFormat {

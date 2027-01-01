@@ -8,10 +8,39 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace we {
 
 namespace {
+
+constexpr char kAudioSnapMagic[4] = {'W', 'E', 'A', 'U'};
+constexpr uint32_t kAudioSnapVersion = 1U;
+
+struct SavedAudioTrack {
+    uint8_t is_sound = 0;
+    uint8_t loop = 0;
+    int32_t slot = 0;
+    int32_t category = 0;
+    float effective_vol = 1.0f;
+    std::string asset_key;
+};
+
+template <typename T>
+void AppendPod(std::vector<uint8_t>& out, const T& val) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&val);
+    out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+
+template <typename T>
+bool ReadPod(std::span<const uint8_t> data, size_t& offset, T& out) {
+    if (offset + sizeof(T) > data.size()) {
+        return false;
+    }
+    std::memcpy(&out, data.data() + offset, sizeof(T));
+    offset += sizeof(T);
+    return true;
+}
 
 float ClampVol01(int32_t vol_0_100) noexcept {
     return std::clamp(static_cast<float>(vol_0_100) / 100.0f, 0.0f, 1.0f);
@@ -53,6 +82,7 @@ void AudioMixer::LoadSlotLocked(ChannelSlot& ch, std::string_view raw_cp932_path
     ch.loop = false;
     ch.stop_on_fade_complete = false;
     ch.loaded = false;
+    ch.asset_key.clear();
     ch.stream.Close();
 
     if (vfs_ == nullptr || raw_cp932_path.empty()) {
@@ -74,6 +104,7 @@ void AudioMixer::LoadSlotLocked(ChannelSlot& ch, std::string_view raw_cp932_path
     }
     if (ch.stream.Open(asset->payload) == StatusCode::kOk) {
         ch.loaded = true;
+        ch.asset_key.assign(raw_cp932_path);
         ch.current_fade = 1.0f;
         ch.target_fade = 1.0f;
         ch.fade_step_per_frame = 0.0f;
@@ -144,6 +175,7 @@ void AudioMixer::AudioPlay(int32_t slot, bool loop) {
     ch.loop = loop;
     ch.playing = true;
     ch.stop_on_fade_complete = false;
+    ch.do_not_resume_on_save_load = false;
     ch.current_fade = 1.0f;
     ch.target_fade = 1.0f;
     ch.fade_step_per_frame = 0.0f;
@@ -224,6 +256,7 @@ void AudioMixer::SoundPlay(int32_t slot, bool loop, int32_t fade_in_ms) {
     ch.loop = loop;
     ch.playing = true;
     ch.stop_on_fade_complete = false;
+    ch.do_not_resume_on_save_load = false;
     if (fade_in_ms > 0) {
         ch.current_fade = 0.0f;
         StartFadeLocked(ch, 1.0f, fade_in_ms, false);
@@ -287,6 +320,152 @@ void AudioMixer::SoundMasterVol(int32_t vol_0_100) {
 void AudioMixer::SoundSilentOn(bool /*silent*/) {
     // Verified against WhiteEternity_FHD.exe 0x43c650: SoundSilentOn(slot) marks only that slot as
     // non-resumable across save/load and NEVER mutes active sound playback.
+}
+
+void AudioMixer::AudioMarkSilentOnSave(int32_t slot) {
+    std::scoped_lock lock(mutex_);
+    if (slot >= 0 && slot < kMaxAudioSlots) {
+        audio_slots_[static_cast<size_t>(slot)].do_not_resume_on_save_load = true;
+    }
+}
+
+void AudioMixer::SoundMarkSilentOnSave(int32_t slot) {
+    std::scoped_lock lock(mutex_);
+    if (slot >= 0 && slot < kMaxSoundSlots) {
+        sound_slots_[static_cast<size_t>(slot)].do_not_resume_on_save_load = true;
+    }
+}
+
+std::vector<uint8_t> AudioMixer::SerializeAudioState() const {
+    std::scoped_lock lock(mutex_);
+    std::vector<SavedAudioTrack> tracks;
+
+    for (int32_t slot = 0; slot < kMaxAudioSlots; ++slot) {
+        const auto& ch = audio_slots_[static_cast<size_t>(slot)];
+        if (!ch.playing || !ch.loaded || ch.stop_on_fade_complete ||
+            ch.do_not_resume_on_save_load || ch.asset_key.empty() ||
+            ch.category == AudioCategory::kVoice) {
+            continue;
+        }
+        tracks.push_back(SavedAudioTrack{
+            .is_sound = 0,
+            .loop = ch.loop ? uint8_t{1} : uint8_t{0},
+            .slot = slot,
+            .category = static_cast<int32_t>(ch.category),
+            .effective_vol = std::clamp(ch.volume_0_1 * ch.target_fade, 0.0f, 1.0f),
+            .asset_key = ch.asset_key,
+        });
+    }
+
+    for (int32_t slot = 0; slot < kMaxSoundSlots; ++slot) {
+        const auto& ch = sound_slots_[static_cast<size_t>(slot)];
+        if (!ch.playing || !ch.loaded || !ch.loop || ch.stop_on_fade_complete ||
+            ch.do_not_resume_on_save_load || ch.asset_key.empty()) {
+            continue;
+        }
+        tracks.push_back(SavedAudioTrack{
+            .is_sound = 1,
+            .loop = 1,
+            .slot = slot,
+            .category = static_cast<int32_t>(ch.category),
+            .effective_vol = std::clamp(ch.volume_0_1 * ch.target_fade, 0.0f, 1.0f),
+            .asset_key = ch.asset_key,
+        });
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(16U + tracks.size() * 32U);
+    out.insert(out.end(), kAudioSnapMagic, kAudioSnapMagic + 4);
+    AppendPod(out, kAudioSnapVersion);
+    const auto count = static_cast<uint32_t>(tracks.size());
+    AppendPod(out, count);
+    for (const auto& t : tracks) {
+        AppendPod(out, t.is_sound);
+        AppendPod(out, t.loop);
+        const uint16_t reserved = 0;
+        AppendPod(out, reserved);
+        AppendPod(out, t.slot);
+        AppendPod(out, t.category);
+        AppendPod(out, t.effective_vol);
+        const auto key_len = static_cast<uint32_t>(t.asset_key.size());
+        AppendPod(out, key_len);
+        out.insert(out.end(), t.asset_key.begin(), t.asset_key.end());
+    }
+    return out;
+}
+
+bool AudioMixer::RestoreAudioState(std::span<const uint8_t> blob) {
+    if (blob.size() < 12U || std::memcmp(blob.data(), kAudioSnapMagic, 4) != 0) {
+        return false;
+    }
+    size_t offset = 4;
+    uint32_t version = 0;
+    uint32_t count = 0;
+    if (!ReadPod(blob, offset, version) || version != kAudioSnapVersion ||
+        !ReadPod(blob, offset, count) || count > 128U) {
+        return false;
+    }
+
+    std::vector<SavedAudioTrack> tracks;
+    tracks.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        SavedAudioTrack t{};
+        uint16_t reserved = 0;
+        uint32_t key_len = 0;
+        if (!ReadPod(blob, offset, t.is_sound) || !ReadPod(blob, offset, t.loop) ||
+            !ReadPod(blob, offset, reserved) || !ReadPod(blob, offset, t.slot) ||
+            !ReadPod(blob, offset, t.category) || !ReadPod(blob, offset, t.effective_vol) ||
+            !ReadPod(blob, offset, key_len) || key_len > 512U || offset + key_len > blob.size()) {
+            return false;
+        }
+        t.asset_key.assign(reinterpret_cast<const char*>(blob.data() + offset), key_len);
+        offset += key_len;
+        tracks.push_back(std::move(t));
+    }
+
+    std::scoped_lock lock(mutex_);
+    for (auto& ch : audio_slots_) {
+        ch.playing = false;
+        ch.stop_on_fade_complete = false;
+        ch.last_applied_gain = 0.0f;
+    }
+    for (auto& ch : sound_slots_) {
+        ch.playing = false;
+        ch.stop_on_fade_complete = false;
+        ch.last_applied_gain = 0.0f;
+    }
+
+    for (const auto& t : tracks) {
+        ChannelSlot* ch_ptr = nullptr;
+        if (t.is_sound == 0 && t.slot >= 0 && t.slot < kMaxAudioSlots) {
+            ch_ptr = &audio_slots_[static_cast<size_t>(t.slot)];
+        } else if (t.is_sound != 0 && t.slot >= 0 && t.slot < kMaxSoundSlots) {
+            ch_ptr = &sound_slots_[static_cast<size_t>(t.slot)];
+        }
+        if (ch_ptr == nullptr) {
+            continue;
+        }
+        ch_ptr->category = static_cast<AudioCategory>(t.category);
+        LoadSlotLocked(*ch_ptr, t.asset_key);
+        if (ch_ptr->loaded) {
+            (void)ch_ptr->stream.SeekStart();
+            ch_ptr->volume_0_1 = std::clamp(t.effective_vol, 0.0f, 1.0f);
+            ch_ptr->loop = (t.loop != 0);
+            ch_ptr->playing = true;
+            ch_ptr->stop_on_fade_complete = false;
+            ch_ptr->do_not_resume_on_save_load = false;
+            ch_ptr->current_fade = 1.0f;
+            ch_ptr->target_fade = 1.0f;
+            ch_ptr->fade_step_per_frame = 0.0f;
+#ifdef __ANDROID__
+            __android_log_print(ANDROID_LOG_INFO, "WhiteEternityAudio",
+                                "RestoreAudioState: replaying %s slot=%d key=%s (loop=%d)",
+                                t.is_sound == 0 ? "Audio" : "Sound", t.slot, t.asset_key.c_str(),
+                                ch_ptr->loop ? 1 : 0);
+#endif
+        }
+    }
+    return true;
 }
 
 void AudioMixer::MixSlotLocked(ChannelSlot& ch, float* out_stereo, int32_t num_frames,
@@ -410,6 +589,15 @@ int32_t AudioMixer::SoundState(int32_t slot) const noexcept {
         return 0;
     }
     return sound_slots_[static_cast<size_t>(slot)].playing ? 1 : 0;
+}
+
+std::string AudioMixer::ActiveAudioKey(int32_t slot) const {
+    std::scoped_lock lock(mutex_);
+    if (slot < 0 || slot >= kMaxAudioSlots) {
+        return {};
+    }
+    const auto& ch = audio_slots_[static_cast<size_t>(slot)];
+    return ch.playing ? ch.asset_key : std::string{};
 }
 
 uint64_t AudioMixer::VoiceLoadSuccessCount() const noexcept {

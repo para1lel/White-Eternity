@@ -726,6 +726,44 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_EQ(scene.GetPrimitive(11)->slot_id, 102);
     scene.PrimSetTile(11, 10, 200, 100, 400, 200);
 
+    // #198 regression: HIDE runs PrimSetRS(191, 0, Null) -> kMotionKeepCurrent MUST preserve
+    // existing scale=1000 on scene root group 191 (never zeroing BG/sprites to 0x0!), and
+    // PrimSetXY/WH/UV/OP/RS2/Z MUST preserve any omitted kMotionKeepCurrent component!
+    scene.PrimGroupIn(191, 0);
+    scene.PrimSetTile(192, 10, 0, 0, 1920, 1080);
+    scene.PrimGroupIn(192, 191);
+    scene.PrimSetRS(191, 150, 1000);
+    scene.PrimSetRS(191, 0, kMotionKeepCurrent);
+    EXPECT_EQ(scene.GetPrimitive(191)->rot_deg10, 0);
+    EXPECT_EQ(scene.GetPrimitive(191)->scale_x_1000, 1000);
+    EXPECT_EQ(scene.GetPrimitive(191)->scale_y_1000, 1000);
+    scene.PrimSetRS(191, kMotionKeepCurrent, 1250);
+    EXPECT_EQ(scene.GetPrimitive(191)->rot_deg10, 0);
+    EXPECT_EQ(scene.GetPrimitive(191)->scale_x_1000, 1250);
+    EXPECT_EQ(scene.GetPrimitive(191)->scale_y_1000, 1250);
+    scene.PrimSetRS2(191, kMotionKeepCurrent, 1000, kMotionKeepCurrent);
+    EXPECT_EQ(scene.GetPrimitive(191)->scale_x_1000, 1000);
+    EXPECT_EQ(scene.GetPrimitive(191)->scale_y_1000, 1250);
+    scene.PrimSetXY(192, 120, 80);
+    scene.PrimSetXY(192, kMotionKeepCurrent, 240);
+    EXPECT_EQ(scene.GetPrimitive(192)->x, 120);
+    EXPECT_EQ(scene.GetPrimitive(192)->y, 240);
+    scene.PrimSetWH(192, 640, 360);
+    scene.PrimSetWH(192, 800, kMotionKeepCurrent);
+    EXPECT_EQ(scene.GetPrimitive(192)->w, 800);
+    EXPECT_EQ(scene.GetPrimitive(192)->h, 360);
+    scene.PrimSetUV(192, 16, 32);
+    scene.PrimSetUV(192, kMotionKeepCurrent, 48);
+    EXPECT_EQ(scene.GetPrimitive(192)->u, 16);
+    EXPECT_EQ(scene.GetPrimitive(192)->v, 48);
+    scene.PrimSetOP(192, 64, 96);
+    scene.PrimSetOP(192, 128, kMotionKeepCurrent);
+    EXPECT_EQ(scene.GetPrimitive(192)->ox, 128);
+    EXPECT_EQ(scene.GetPrimitive(192)->oy, 96);
+    scene.PrimSetZ(192, 1000);
+    scene.PrimSetZ(192, kMotionKeepCurrent);
+    EXPECT_EQ(scene.GetPrimitive(192)->z, 1000);
+
     // 3D Z-projected 4K CG (yuki_e03a6): wh=3840x2160, xy=(0,0), op=(1920,1080), z=2000
     // -> z_scale=0.5, cmd.xy + cmd.op == (960, 540), projecting to exact [0..1920] x [0..1080]!
     scene.V3DSet(0, 0, 0);

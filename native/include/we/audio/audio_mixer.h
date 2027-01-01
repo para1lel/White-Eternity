@@ -3,7 +3,10 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
+#include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "we/audio/opus_stream.h"
 #include "we/subsystems.h"
@@ -44,6 +47,11 @@ class AudioMixer final : public IAudioBackend {
     void SoundMasterVol(int32_t vol_0_100) override;
     void SoundSilentOn(bool silent) override;
 
+    void AudioMarkSilentOnSave(int32_t slot) override;
+    void SoundMarkSilentOnSave(int32_t slot) override;
+    [[nodiscard]] std::vector<uint8_t> SerializeAudioState() const override;
+    bool RestoreAudioState(std::span<const uint8_t> blob) override;
+
     // Mixes num_frames of interleaved 48 kHz stereo float into out_stereo (2 * num_frames floats).
     // When non_blocking is true (real-time audio callback), falls back to silence if lock
     // contended.
@@ -52,17 +60,20 @@ class AudioMixer final : public IAudioBackend {
     [[nodiscard]] bool HasActivePlayback() const noexcept;
     [[nodiscard]] bool IsCategoryPlaying(AudioCategory category) const noexcept;
     [[nodiscard]] int32_t SoundState(int32_t slot) const noexcept;
+    [[nodiscard]] std::string ActiveAudioKey(int32_t slot) const;
     [[nodiscard]] uint64_t VoiceLoadSuccessCount() const noexcept;
     [[nodiscard]] uint64_t VoiceLoadMissCount() const noexcept;
 
    private:
     struct ChannelSlot {
         OpusMemoryStream stream;
+        std::string asset_key;
         AudioCategory category = AudioCategory::kBgm;
         bool loaded = false;
         bool playing = false;
         bool loop = false;
         bool stop_on_fade_complete = false;
+        bool do_not_resume_on_save_load = false;
         float volume_0_1 = 1.0f;
         float current_fade = 1.0f;
         float target_fade = 1.0f;

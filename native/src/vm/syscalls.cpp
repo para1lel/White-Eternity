@@ -239,6 +239,9 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             // per-slot save-resume flag [ch+0x14]=1 ("do not replay finished voice on Load").
             // It NEVER globally mutes audio playback (WhiteEternity.hcb:05d243 calls it with
             // G[216]=3 after every dialogue line!).
+            if (aud != nullptr) {
+                aud->AudioMarkSilentOnSave(AsInt(a[0]));
+            }
             return;
         case SyscallOp::kAudioState:
             // Verified at WhiteEternity_FHD.exe 0x439da8: returns Bool(true)/Null, NOT Int(1/0)!
@@ -285,6 +288,9 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kSoundSilentOn:
             // Verified at WhiteEternity_FHD.exe 0x43c650: per-slot save-resume flag, never global
             // mute.
+            if (aud != nullptr) {
+                aud->SoundMarkSilentOnSave(AsInt(a[0]));
+            }
             return;
         case SyscallOp::kSoundStop:
             if (aud != nullptr) {
@@ -401,14 +407,16 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             if (ren != nullptr) ren->PrimSetNull(AsInt(a[0]));
             return;
         case SyscallOp::kPrimSetOP:
-            if (ren != nullptr) ren->PrimSetOP(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            if (ren != nullptr) ren->PrimSetOP(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]));
             return;
         case SyscallOp::kPrimSetRS:
-            if (ren != nullptr) ren->PrimSetRS(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            // Verified in WhiteEternity.hcb 0x05d418 (HIDE mode: PrimSetRS(191, 0, Null)) &
+            // 0x01e405 (PrimSetRS(240, Null, 2000)): Null means keep current rot/scale!
+            if (ren != nullptr) ren->PrimSetRS(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]));
             return;
         case SyscallOp::kPrimSetRS2:
             if (ren != nullptr) {
-                ren->PrimSetRS2(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+                ren->PrimSetRS2(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), motion_val(a[3]));
             }
             return;
         case SyscallOp::kPrimSetSnow:
@@ -433,13 +441,13 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             }
             return;
         case SyscallOp::kPrimSetUV:
-            if (ren != nullptr) ren->PrimSetUV(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            if (ren != nullptr) ren->PrimSetUV(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]));
             return;
         case SyscallOp::kPrimSetWH:
-            if (ren != nullptr) ren->PrimSetWH(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            if (ren != nullptr) ren->PrimSetWH(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]));
             return;
         case SyscallOp::kPrimSetXY:
-            if (ren != nullptr) ren->PrimSetXY(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
+            if (ren != nullptr) ren->PrimSetXY(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]));
             return;
         case SyscallOp::kPrimSetZ:
             if (ren != nullptr) ren->PrimSetZ(AsInt(a[0]), AsInt(a[1]));
@@ -920,10 +928,12 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         }
         case SyscallOp::kHistoryGet: {
-            // Verified in WhiteEternity.hcb (0x05fa06, 0x09eeb6, 0x0a01be..0x0a01d2) &
-            // AstralAirFinale.hcb (0x075ebc, 0x0bd0ad, 0x0be3b5..0x0be3c9):
+            // Verified in WhiteEternity.hcb (0x05fa06, 0x09eeb6, 0x0a01be..0x0a01d2, 0x09fca0) &
+            // AstralAirFinale.hcb (0x075ebc, 0x0bd0ad, 0x0be3b5..0x0be3c9, 0x0bde97):
             //   HistoryGet(Null, Null)   -> returns total entry count (Int)
-            //   HistoryGet(field, index) -> field 0=name, 1=text, 2=voice; index 0=newest!
+            //   HistoryGet(field, index) -> field 0=name (Str), 1=text (Str), 2=voice ID
+            //   (Int/Null);
+            //                               index 0=newest!
             if (a[0].tag == static_cast<uint8_t>(ValueTag::kNull) &&
                 a[1].tag == static_cast<uint8_t>(ValueTag::kNull)) {
                 t.temp = MakeInt(static_cast<int32_t>(history_.size()));
@@ -936,9 +946,12 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
                 t.temp = MakeNull();
                 return;
             }
-            const auto& opt = history_[static_cast<size_t>(idx)].fields[static_cast<size_t>(field)];
-            if (opt.has_value()) {
-                t.temp = AllocDynString(*opt);
+            const HistoryField& hf =
+                history_[static_cast<size_t>(idx)].fields[static_cast<size_t>(field)];
+            if (hf.str.has_value()) {
+                t.temp = AllocDynString(*hf.str);
+            } else if (hf.is_set && hf.value.tag != static_cast<uint8_t>(ValueTag::kNull)) {
+                t.temp = hf.value;
             } else if (field == 0 || field == 1) {
                 // Backlog checks `HistoryGet(0, idx) != ""` to decide whether to show nameplate.
                 t.temp = AllocDynString(std::string{});
@@ -951,10 +964,10 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kHistorySet: {
             // Verified in WhiteEternity.hcb (0x05c3ec..0x05c3fc, 0x05c932) & AstralAirFinale.hcb
             // (0x0728a2..0x0728b2, 0x072de8):
-            //   HistorySet(Null, Null)     -> commits/closes current entry so next line pushes new
-            //   HistorySet(0, speaker_str) -> speaker name of newest entry (index 0)
-            //   HistorySet(1, text_str)    -> dialogue body of newest entry (index 0)
-            //   HistorySet(2, voice_str)   -> voice key (or Null) of newest entry (index 0)
+            //   HistorySet(Null, Null)  -> commits/closes current entry so next line pushes new
+            //   HistorySet(0, speaker)  -> speaker name string (or Null) of newest entry
+            //   HistorySet(1, text)     -> dialogue body string of newest entry
+            //   HistorySet(2, voice_id) -> 9-digit integer voice ID (G[292]) or Null
             if (a[0].tag == static_cast<uint8_t>(ValueTag::kNull) &&
                 a[1].tag == static_cast<uint8_t>(ValueTag::kNull)) {
                 history_entry_open_ = false;
@@ -965,21 +978,23 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
                 return;
             }
             if (!history_entry_open_ || history_.empty() ||
-                (field == 0 && history_.front().field_set[0])) {
+                (field == 0 && history_.front().fields[0].is_set)) {
                 history_.emplace_front();
                 if (history_.size() > kMaxHistoryEntries) {
                     history_.pop_back();
                 }
                 history_entry_open_ = true;
             }
-            auto& entry = history_.front();
+            HistoryField& hf = history_.front().fields[static_cast<size_t>(field)];
+            hf.is_set = true;
             const auto vtag = static_cast<ValueTag>(a[1].tag);
             if (vtag == ValueTag::kConstStr || vtag == ValueTag::kDynStr) {
-                entry.fields[static_cast<size_t>(field)] = ResolveRawString(a[1]);
+                hf.str = ResolveRawString(a[1]);
+                hf.value = MakeNull();
             } else {
-                entry.fields[static_cast<size_t>(field)].reset();
+                hf.str.reset();
+                hf.value = a[1];
             }
-            entry.field_set[static_cast<size_t>(field)] = true;
             return;
         }
 

@@ -144,6 +144,17 @@ TEST(SaveFormatTest, SlotSaveAndAtomicFileBackendRoundTrip) {
     ASSERT_EQ(decoded.threads.size(), 1u);
     EXPECT_EQ(decoded.threads[0].pc, 0x403c5u);
     EXPECT_EQ(decoded.scene_blob, slot.scene_blob);
+    EXPECT_TRUE(decoded.audio_blob.empty());  // Legacy WES1 without audio_blob loads cleanly!
+
+    // Round-trip WES1 WITH optional audio_blob (v1.0.3+ BGM/SE restore)
+    SlotSaveData slot_with_audio = slot;
+    slot_with_audio.audio_blob = {'W', 'E', 'A', 'U', 0x01, 0x00, 0x00, 0x00, 0x2A};
+    std::vector<uint8_t> audio_bytes;
+    ASSERT_EQ(SaveFormat::SerializeSlotSave(slot_with_audio, audio_bytes), StatusCode::kOk);
+    SlotSaveData decoded_audio;
+    ASSERT_EQ(SaveFormat::ParseSlotSave(audio_bytes, decoded_audio), StatusCode::kOk);
+    EXPECT_EQ(decoded_audio.scene_blob, slot_with_audio.scene_blob);
+    EXPECT_EQ(decoded_audio.audio_blob, slot_with_audio.audio_blob);
 
     // End-to-end FvpVm array (GA[]) SaveCreate(3, Null) + ThreadNext -> SaveWrite -> Load
     // round-trip via FileSaveBackend.

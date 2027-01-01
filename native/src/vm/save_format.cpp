@@ -280,6 +280,11 @@ StatusCode SaveFormat::SerializeSlotSave(const SlotSaveData& data, std::vector<u
 
     AppendU32(out, static_cast<uint32_t>(data.scene_blob.size()));
     out.insert(out.end(), data.scene_blob.begin(), data.scene_blob.end());
+
+    if (!data.audio_blob.empty()) {
+        AppendU32(out, static_cast<uint32_t>(data.audio_blob.size()));
+        out.insert(out.end(), data.audio_blob.begin(), data.audio_blob.end());
+    }
     return StatusCode::kOk;
 }
 
@@ -435,6 +440,20 @@ StatusCode SaveFormat::ParseSlotSave(std::span<const uint8_t> bytes, SlotSaveDat
         s.scene_blob.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
                             bytes.begin() + static_cast<std::ptrdiff_t>(pos + scene_len));
         pos += scene_len;
+    }
+
+    if (pos < bytes.size()) {
+        if (pos + 4 > bytes.size()) {
+            return StatusCode::kCorruptFormat;
+        }
+        const uint32_t audio_len = ReadU32(bytes, pos);
+        pos += 4;
+        if (pos + audio_len > bytes.size()) {
+            return StatusCode::kCorruptFormat;
+        }
+        s.audio_blob.assign(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
+                            bytes.begin() + static_cast<std::ptrdiff_t>(pos + audio_len));
+        pos += audio_len;
     }
 
     out = std::move(s);

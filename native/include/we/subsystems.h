@@ -286,6 +286,16 @@ class IAudioBackend {
     virtual void SoundVol(int32_t slot, int32_t vol_0_100, int32_t fade_ms) = 0;
     virtual void SoundMasterVol(int32_t vol_0_100) = 0;
     virtual void SoundSilentOn(bool silent) = 0;
+
+    // Per-slot save-resume suppression (WhiteEternity_FHD.exe 0x439d30 / 0x43c650):
+    // AudioSilentOn(slot) / SoundSilentOn(slot) marks a slot so Save/Load skips replaying it
+    // (cleared on next AudioPlay / SoundPlay).
+    virtual void AudioMarkSilentOnSave(int32_t /*slot*/) {}
+    virtual void SoundMarkSilentOnSave(int32_t /*slot*/) {}
+
+    // Audio/Sound snapshot for Save/Load (preserves BGM, BGM2, looping ambient SE).
+    [[nodiscard]] virtual std::vector<uint8_t> SerializeAudioState() const { return {}; }
+    virtual bool RestoreAudioState(std::span<const uint8_t> /*blob*/) { return true; }
 };
 
 // -----------------------------------------------------------------------------

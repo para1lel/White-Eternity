@@ -84,6 +84,7 @@ void InputBackend::OnTouchDown(int32_t pointer_id, float phys_x, float phys_y,
     swipe_consumed_ = false;
     long_press_active_ = false;
     two_finger_seen_ = false;
+    two_finger_moved_ = false;
     pending_tap_click_ = false;
     hover_frames_at_touch_ = 0;
 }
@@ -97,7 +98,18 @@ void InputBackend::OnTouchMove(int32_t pointer_id, float phys_x, float phys_y,
     curs_x_ = vx;
     curs_y_ = vy;
 
-    if (!primary_down_ || pointer_id != primary_id_ || two_finger_seen_) {
+    if (two_finger_seen_) {
+        if (primary_down_ && pointer_id == primary_id_) {
+            const float dx = phys_x - down_x_;
+            const float dy = phys_y - down_y_;
+            if (std::hypot(dx, dy) > kTapSlopPx) {
+                two_finger_moved_ = true;
+            }
+        }
+        return;
+    }
+
+    if (!primary_down_ || pointer_id != primary_id_) {
         return;
     }
 
@@ -139,13 +151,15 @@ void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
 
     if (two_finger_seen_) {
         if (remaining_pointers == 0) {
-            // Two-finger tap -> Right click (System menu / Cancel)
-            if ((time_ms - down_time_ms_) < kLongPressMs && !swipe_consumed_) {
+            // Stationary two-finger tap -> Right click (System menu / Cancel); pinch/drag ignored.
+            if (!two_finger_moved_ && !moved_beyond_slop_ &&
+                (time_ms - down_time_ms_) < kLongPressMs && !swipe_consumed_) {
                 pending_pulse_mask_ |= InputBitMask(InputBit::kMouseRight);
             }
             primary_down_ = false;
             primary_id_ = -1;
             two_finger_seen_ = false;
+            two_finger_moved_ = false;
         }
         return;
     }
@@ -174,6 +188,7 @@ void InputBackend::OnTouchCancel() noexcept {
     primary_down_ = false;
     primary_id_ = -1;
     two_finger_seen_ = false;
+    two_finger_moved_ = false;
     swipe_consumed_ = false;
     pending_tap_click_ = false;
     hover_frames_at_touch_ = 0;

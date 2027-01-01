@@ -34,11 +34,15 @@ struct VmStats {
     uint64_t frames_stepped = 0;
 };
 
+struct HistoryField {
+    bool is_set = false;
+    std::optional<std::string> str;  // Raw CP932 bytes for kConstStr / kDynStr (safe across Load)
+    RawFvpValue value{};  // Preserves kInt (e.g. 9-digit voice ID!), kFloat, kBool, kNull
+};
+
 struct HistoryEntry {
-    // Field 0 = speaker name (raw CP932), Field 1 = dialogue text (raw CP932),
-    // Field 2 = voice key (raw CP932; nullopt if unvoiced).
-    std::array<std::optional<std::string>, 3> fields{};
-    std::array<bool, 3> field_set{};
+    // Field 0 = speaker name, Field 1 = dialogue text, Field 2 = voice ID (Int or Null).
+    std::array<HistoryField, 3> fields{};
 };
 
 class FvpVm {

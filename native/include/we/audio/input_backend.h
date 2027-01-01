@@ -102,6 +102,7 @@ class InputBackend final : public IInputBackend {
     bool swipe_consumed_ = false;
     bool long_press_active_ = false;
     bool two_finger_seen_ = false;
+    bool two_finger_moved_ = false;
     bool pending_tap_click_ = false;
     int32_t hover_frames_at_touch_ = 0;
 };

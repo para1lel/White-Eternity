@@ -2,9 +2,13 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +19,7 @@
 #include "we/audio/opus_stream.h"
 #include "we/audio/video_backend.h"
 #include "we/vfs.h"
+#include "we/wepk.h"
 
 namespace {
 
@@ -180,6 +185,136 @@ TEST(AudioMixerTest, DecodeRealOpusPacksAndVerifyLoopFadeMuteMix) {
     }
 }
 
+TEST(AudioMixerTest, SerializeAndRestoreAudioSnapshotRestoresBgmAndSkipsSilentVoice) {
+    // Minimal 381-byte valid 48kHz Ogg Opus clip (zero external file dependency).
+    static constexpr std::array<uint8_t, 381> kMiniOpus = {
+        0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41,
+        0xb7, 0x28, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x60, 0xa5, 0x5d, 0xb5, 0x01, 0x13, 0x4f, 0x70,
+        0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x01, 0x38, 0x01, 0x80, 0xbb, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x4f, 0x67, 0x67, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x41, 0xb7, 0x28, 0x3e, 0x01, 0x00, 0x00, 0x00, 0x45, 0x0c, 0x8c, 0x34, 0x01, 0x93,
+        0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73, 0x1d, 0x00, 0x00, 0x00, 0x6c, 0x69, 0x62,
+        0x6f, 0x70, 0x75, 0x73, 0x20, 0x31, 0x2e, 0x36, 0x2e, 0x31, 0x2c, 0x20, 0x6c, 0x69, 0x62,
+        0x6f, 0x70, 0x75, 0x73, 0x65, 0x6e, 0x63, 0x20, 0x30, 0x2e, 0x33, 0x02, 0x00, 0x00, 0x00,
+        0x23, 0x00, 0x00, 0x00, 0x45, 0x4e, 0x43, 0x4f, 0x44, 0x45, 0x52, 0x3d, 0x6f, 0x70, 0x75,
+        0x73, 0x65, 0x6e, 0x63, 0x20, 0x66, 0x72, 0x6f, 0x6d, 0x20, 0x6f, 0x70, 0x75, 0x73, 0x2d,
+        0x74, 0x6f, 0x6f, 0x6c, 0x73, 0x20, 0x30, 0x2e, 0x32, 0x3b, 0x00, 0x00, 0x00, 0x45, 0x4e,
+        0x43, 0x4f, 0x44, 0x45, 0x52, 0x5f, 0x4f, 0x50, 0x54, 0x49, 0x4f, 0x4e, 0x53, 0x3d, 0x2d,
+        0x2d, 0x62, 0x69, 0x74, 0x72, 0x61, 0x74, 0x65, 0x20, 0x31, 0x36, 0x20, 0x2d, 0x2d, 0x70,
+        0x61, 0x64, 0x64, 0x69, 0x6e, 0x67, 0x20, 0x30, 0x20, 0x2d, 0x2d, 0x64, 0x69, 0x73, 0x63,
+        0x61, 0x72, 0x64, 0x2d, 0x63, 0x6f, 0x6d, 0x6d, 0x65, 0x6e, 0x74, 0x73, 0x4f, 0x67, 0x67,
+        0x53, 0x00, 0x04, 0xf8, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0xb7, 0x28, 0x3e,
+        0x02, 0x00, 0x00, 0x00, 0xf4, 0x1f, 0x6d, 0xd2, 0x02, 0x49, 0x39, 0x78, 0x83, 0x3f, 0x2d,
+        0x56, 0x82, 0x74, 0xf4, 0x00, 0x00, 0x0a, 0x96, 0xde, 0x06, 0x82, 0x2a, 0xbc, 0x32, 0x97,
+        0xeb, 0x59, 0x29, 0x12, 0xbb, 0x06, 0xfb, 0x22, 0xfc, 0xb4, 0xbf, 0xc3, 0x41, 0x99, 0x88,
+        0x3a, 0x6c, 0xd2, 0x5c, 0x63, 0x35, 0xe8, 0x47, 0xba, 0x31, 0xfa, 0x2a, 0x76, 0xa1, 0xe2,
+        0xaa, 0x57, 0x89, 0xea, 0xdb, 0x36, 0x74, 0x8c, 0x64, 0x01, 0xb3, 0x3f, 0x6b, 0xe0, 0x4f,
+        0xcb, 0x54, 0x2d, 0x21, 0xc2, 0xe3, 0x14, 0x00, 0xb3, 0x78, 0xac, 0x31, 0x41, 0x08, 0xd2,
+        0xd6, 0x47, 0x69, 0x5b, 0xd8, 0x66, 0x19, 0x1b, 0x0b, 0x8c, 0xbd, 0x47, 0x6c, 0xf0, 0x90,
+        0x58, 0x00, 0x38, 0x89, 0x61, 0x79, 0x6d, 0x0c, 0x38, 0xba, 0xf7, 0xd7, 0x9e, 0xe6, 0xe0,
+        0x99, 0x9b, 0x80, 0xb1, 0x3e, 0x21, 0xdc, 0xe1, 0x17, 0x5e, 0x55, 0x15, 0x8c, 0xac, 0x4e,
+        0x2c, 0x7a, 0x8f, 0x1e, 0xa7, 0xe2,
+    };
+
+    // Build a tiny synthetic WEPK archive containing bgm/001, bgm/002, se_env/001, voice/010000160.
+    const std::vector<std::string> keys = {"bgm/001", "bgm/002", "se_env/001", "voice/010000160"};
+    struct Rec {
+        std::string key;
+        uint64_t hash;
+        uint32_t name_off;
+    };
+    std::vector<Rec> recs;
+    std::string name_pool;
+    for (const auto& k : keys) {
+        const auto off = static_cast<uint32_t>(name_pool.size());
+        name_pool.append(k);
+        recs.push_back(Rec{k, we::WepkHash64(k.data(), k.size()), off});
+    }
+    std::sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) {
+        return a.hash != b.hash ? (a.hash < b.hash) : (a.key < b.key);
+    });
+
+    const uint64_t index_off = sizeof(we::WepkHeader);
+    const uint64_t names_off = index_off + recs.size() * sizeof(we::WepkEntry);
+    const uint64_t data_off = (names_off + name_pool.size() + 63ULL) & ~63ULL;
+    const uint64_t total_size = data_off + kMiniOpus.size();
+    std::vector<uint8_t> pak_bytes(total_size, 0);
+
+    we::WepkHeader hdr{};
+    std::memcpy(hdr.magic, we::kWepkMagic, 4);
+    hdr.version = we::kWepkVersion;
+    hdr.domain_id = 2;
+    hdr.entry_count = static_cast<uint32_t>(recs.size());
+    hdr.index_offset = index_off;
+    hdr.names_offset = names_off;
+    hdr.names_size = name_pool.size();
+    hdr.data_offset = data_off;
+    std::memcpy(pak_bytes.data(), &hdr, sizeof(hdr));
+    for (size_t i = 0; i < recs.size(); ++i) {
+        we::WepkEntry e{};
+        e.name_hash64 = recs[i].hash;
+        e.data_offset = data_off;
+        e.data_size = static_cast<uint32_t>(kMiniOpus.size());
+        e.name_offset = recs[i].name_off;
+        e.name_len = static_cast<uint16_t>(recs[i].key.size());
+        e.codec = we::WepkCodec::kOggOpus;
+        std::memcpy(pak_bytes.data() + index_off + i * sizeof(we::WepkEntry), &e, sizeof(e));
+    }
+    std::memcpy(pak_bytes.data() + names_off, name_pool.data(), name_pool.size());
+    std::memcpy(pak_bytes.data() + data_off, kMiniOpus.data(), kMiniOpus.size());
+
+    const auto tmp_pak = std::filesystem::temp_directory_path() / "we_audio_snap_test.pak";
+    {
+        std::ofstream ofs(tmp_pak, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(pak_bytes.data()),
+                  static_cast<std::streamsize>(pak_bytes.size()));
+    }
+    auto archive = MountPakFile(tmp_pak);
+    ASSERT_NE(archive, nullptr);
+
+    we::LayeredVfs vfs;
+    vfs.AddArchive(2, archive);
+
+    we::AudioMixer mixer(&vfs);
+    // Scene A: BGM/001 looping + looping ambient SE + voice marked AudioMarkSilentOnSave(3).
+    mixer.AudioType(0, we::AudioCategory::kBgm);
+    mixer.AudioLoad(0, "BGM/001");
+    mixer.AudioPlay(0, true);
+    mixer.SoundType(1, we::AudioCategory::kSeEnv);
+    mixer.SoundLoad(1, "se_env/001");
+    mixer.SoundPlay(1, true, 0);
+    mixer.AudioType(3, we::AudioCategory::kVoice);
+    mixer.AudioLoad(3, "voice/010000160");
+    mixer.AudioPlay(3, false);
+    mixer.AudioMarkSilentOnSave(3);
+
+    const auto snap = mixer.SerializeAudioState();
+    ASSERT_GE(snap.size(), 12U);
+
+    // Switch to Scene B: BGM/002 playing, ambient SE stopped.
+    mixer.AudioLoad(0, "BGM/002");
+    mixer.AudioPlay(0, true);
+    mixer.SoundStop(1, 0);
+    EXPECT_EQ(mixer.ActiveAudioKey(0), "BGM/002");
+    EXPECT_EQ(mixer.SoundState(1), 0);
+
+    // Reject corrupt blob without disrupting current playback.
+    const std::vector<uint8_t> bad_blob = {'B', 'A', 'D', '!', 1, 2};
+    EXPECT_FALSE(mixer.RestoreAudioState(bad_blob));
+    EXPECT_EQ(mixer.ActiveAudioKey(0), "BGM/002");
+
+    // Restore Scene A snapshot -> BGM/001 & ambient SE resume, voice does NOT replay!
+    ASSERT_TRUE(mixer.RestoreAudioState(snap));
+    EXPECT_EQ(mixer.AudioState(0), 1);
+    EXPECT_EQ(mixer.ActiveAudioKey(0), "BGM/001");
+    EXPECT_EQ(mixer.SoundState(1), 1);
+    EXPECT_EQ(mixer.AudioState(3), 0);
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_pak, ec);
+}
+
 TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     we::InputBackend input;
     // Xiaomi 20:9 landscape (2400x1080): centered 16:9 rect is x in [240..2160], y in [0..1080].
@@ -252,6 +387,17 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     input.BeginFrame(2106);
     EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kMouseRight), 0U);
     EXPECT_NE(input.InputGetUp() & kCancelMask, 0U);
+    input.EndFrame();
+
+    // Two-finger pinch/drag (> slop) must NOT fire kMouseRight/kCancel
+    input.OnTouchDown(0, 1000.0f, 500.0f, 1, 2200);
+    input.OnTouchDown(1, 1300.0f, 500.0f, 2, 2210);
+    input.OnTouchMove(0, 900.0f, 500.0f, 2240);
+    input.OnTouchUp(1, 1400.0f, 500.0f, 1, 2260);
+    input.OnTouchUp(0, 900.0f, 500.0f, 0, 2270);
+    input.BeginFrame(2270);
+    EXPECT_EQ(input.InputGetDown() & we::InputBitMask(we::InputBit::kMouseRight), 0U);
+    EXPECT_EQ(input.InputGetDown() & kCancelMask, 0U);
     input.EndFrame();
 
     // ControlMask(1) suppresses ONLY kCtrl (bit 1), preserving LMB/kConfirm and Back/kCancel

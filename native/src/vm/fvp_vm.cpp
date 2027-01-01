@@ -990,6 +990,9 @@ SlotSaveData FvpVm::CaptureSlotSnapshot(int32_t slot_id) const {
         snap.thumbnail = backends_.render->CaptureThumbnail(thumb_w, thumb_h);
         snap.scene_blob = backends_.render->SerializeSceneState();
     }
+    if (backends_.audio != nullptr) {
+        snap.audio_blob = backends_.audio->SerializeAudioState();
+    }
     snap.threads.resize(kMaxThreads);
     for (uint32_t i = 0; i < kMaxThreads; ++i) {
         const Thread& src = threads_[i];
@@ -1053,6 +1056,9 @@ StatusCode FvpVm::RestoreSlotSnapshot(const SlotSaveData& snap) {
     close_requested_ = false;
     if (backends_.render != nullptr && !snap.scene_blob.empty()) {
         (void)backends_.render->RestoreSceneState(snap.scene_blob);
+    }
+    if (backends_.audio != nullptr && !snap.audio_blob.empty()) {
+        (void)backends_.audio->RestoreAudioState(snap.audio_blob);
     }
     return StatusCode::kOk;
 }

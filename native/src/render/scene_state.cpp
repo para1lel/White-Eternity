@@ -787,8 +787,12 @@ void SceneState::PrimSetXY(int32_t prim_id, int32_t x, int32_t y) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.x = x;
-    p.y = y;
+    if (x != kMotionKeepCurrent) {
+        p.x = x;
+    }
+    if (y != kMotionKeepCurrent) {
+        p.y = y;
+    }
     dirty_ = true;
 }
 
@@ -797,8 +801,12 @@ void SceneState::PrimSetWH(int32_t prim_id, int32_t w, int32_t h) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.w = w;
-    p.h = h;
+    if (w != kMotionKeepCurrent) {
+        p.w = w;
+    }
+    if (h != kMotionKeepCurrent) {
+        p.h = h;
+    }
     dirty_ = true;
 }
 
@@ -807,8 +815,12 @@ void SceneState::PrimSetUV(int32_t prim_id, int32_t u, int32_t v) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.u = u;
-    p.v = v;
+    if (u != kMotionKeepCurrent) {
+        p.u = u;
+    }
+    if (v != kMotionKeepCurrent) {
+        p.v = v;
+    }
     dirty_ = true;
 }
 
@@ -817,8 +829,12 @@ void SceneState::PrimSetOP(int32_t prim_id, int32_t ox, int32_t oy) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.ox = ox;
-    p.oy = oy;
+    if (ox != kMotionKeepCurrent) {
+        p.ox = ox;
+    }
+    if (oy != kMotionKeepCurrent) {
+        p.oy = oy;
+    }
     dirty_ = true;
 }
 
@@ -826,7 +842,9 @@ void SceneState::PrimSetZ(int32_t prim_id, int32_t z) {
     if (!ValidPrim(prim_id)) {
         return;
     }
-    prims_[static_cast<size_t>(prim_id)].z = z;
+    if (z != kMotionKeepCurrent) {
+        prims_[static_cast<size_t>(prim_id)].z = z;
+    }
     dirty_ = true;
 }
 
@@ -835,9 +853,13 @@ void SceneState::PrimSetRS(int32_t prim_id, int32_t rot_deg10, int32_t scale_100
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.rot_deg10 = rot_deg10;
-    p.scale_x_1000 = scale_1000;
-    p.scale_y_1000 = scale_1000;
+    if (rot_deg10 != kMotionKeepCurrent) {
+        p.rot_deg10 = rot_deg10;
+    }
+    if (scale_1000 != kMotionKeepCurrent) {
+        p.scale_x_1000 = scale_1000;
+        p.scale_y_1000 = scale_1000;
+    }
     dirty_ = true;
 }
 
@@ -846,9 +868,15 @@ void SceneState::PrimSetRS2(int32_t prim_id, int32_t rot_deg10, int32_t sx_1000,
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.rot_deg10 = rot_deg10;
-    p.scale_x_1000 = sx_1000;
-    p.scale_y_1000 = sy_1000;
+    if (rot_deg10 != kMotionKeepCurrent) {
+        p.rot_deg10 = rot_deg10;
+    }
+    if (sx_1000 != kMotionKeepCurrent) {
+        p.scale_x_1000 = sx_1000;
+    }
+    if (sy_1000 != kMotionKeepCurrent) {
+        p.scale_y_1000 = sy_1000;
+    }
     dirty_ = true;
 }
 

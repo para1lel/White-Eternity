@@ -48,13 +48,21 @@ class MockRenderBackend final : public IRenderBackend {
     }
     void PrimSetAlpha(int32_t, int32_t) override {}
     void PrimSetBlend(int32_t, BlendMode) override {}
-    void PrimSetXY(int32_t, int32_t, int32_t) override {}
-    void PrimSetWH(int32_t, int32_t, int32_t) override {}
+    void PrimSetXY(int32_t prim_id, int32_t x, int32_t y) override {
+        last_prim_xy = {prim_id, x, y};
+    }
+    void PrimSetWH(int32_t prim_id, int32_t w, int32_t h) override {
+        last_prim_wh = {prim_id, w, h};
+    }
     void PrimSetUV(int32_t, int32_t, int32_t) override {}
     void PrimSetOP(int32_t, int32_t, int32_t) override {}
     void PrimSetZ(int32_t, int32_t) override {}
-    void PrimSetRS(int32_t, int32_t, int32_t) override {}
-    void PrimSetRS2(int32_t, int32_t, int32_t, int32_t) override {}
+    void PrimSetRS(int32_t prim_id, int32_t rot, int32_t scale) override {
+        last_prim_rs = {prim_id, rot, scale};
+    }
+    void PrimSetRS2(int32_t prim_id, int32_t rot, int32_t sx, int32_t sy) override {
+        last_prim_rs2 = {prim_id, rot, sx, sy};
+    }
     void PrimSetSprt(int32_t prim_id, int32_t graph_slot, int32_t, int32_t) override {
         prim_sprts.emplace_back(prim_id, graph_slot);
     }
@@ -192,6 +200,10 @@ class MockRenderBackend final : public IRenderBackend {
     int32_t last_rgba_w = 0;
     int32_t last_rgba_h = 0;
     std::vector<uint8_t> last_rgba_pixels;
+    std::tuple<int32_t, int32_t, int32_t> last_prim_xy{0, 0, 0};
+    std::tuple<int32_t, int32_t, int32_t> last_prim_wh{0, 0, 0};
+    std::tuple<int32_t, int32_t, int32_t> last_prim_rs{0, 0, 0};
+    std::tuple<int32_t, int32_t, int32_t, int32_t> last_prim_rs2{0, 0, 0, 0};
 };
 
 class MockAudioBackend final : public IAudioBackend {
@@ -215,10 +227,21 @@ class MockAudioBackend final : public IAudioBackend {
     void SoundVol(int32_t, int32_t, int32_t) override {}
     void SoundMasterVol(int32_t) override {}
     void SoundSilentOn(bool) override { ++sound_silent_calls; }
+    void AudioMarkSilentOnSave(int32_t slot) override { last_audio_silent_slot = slot; }
+    void SoundMarkSilentOnSave(int32_t slot) override { last_sound_silent_slot = slot; }
+    std::vector<uint8_t> SerializeAudioState() const override { return serialized_audio; }
+    bool RestoreAudioState(std::span<const uint8_t> blob) override {
+        restored_audio.assign(blob.begin(), blob.end());
+        return true;
+    }
 
     int32_t audio_state_result = 0;
     int32_t audio_silent_calls = 0;
     int32_t sound_silent_calls = 0;
+    int32_t last_audio_silent_slot = -1;
+    int32_t last_sound_silent_slot = -1;
+    std::vector<uint8_t> serialized_audio;
+    std::vector<uint8_t> restored_audio;
     std::vector<std::pair<int32_t, std::string>> audio_loads;
     std::vector<std::pair<int32_t, bool>> audio_plays;
     std::vector<std::pair<int32_t, std::string>> sound_loads;
@@ -1796,6 +1819,145 @@ TEST(FvpVmTest, BacklogHistoryRingBufferAndQuickBarHoverBlocksDialogueAdvance) {
     ASSERT_TRUE(qb_vm.StepFrame(16));
     EXPECT_EQ(qb_vm.GetGlobalInt(10), 1);
     EXPECT_EQ(qb_vm.GetGlobalInt(11), 0);
+}
+
+TEST(FvpVmTest, BacklogVoiceIntIdPrimSetNullKeepCurrentAndLoadAudioSnapshot) {
+    class MemSaveBackend final : public ISaveBackend {
+       public:
+        StatusCode ReadGlobalSave(std::vector<uint8_t>&) const override {
+            return StatusCode::kNotFound;
+        }
+        StatusCode WriteGlobalSave(std::span<const uint8_t>) override { return StatusCode::kOk; }
+        StatusCode ReadSlotSave(int32_t slot, std::vector<uint8_t>& out) const override {
+            const auto it = slots.find(slot);
+            if (it == slots.end()) return StatusCode::kNotFound;
+            out = it->second;
+            return StatusCode::kOk;
+        }
+        StatusCode WriteSlotSave(int32_t slot, std::span<const uint8_t> bytes) override {
+            slots[slot].assign(bytes.begin(), bytes.end());
+            return StatusCode::kOk;
+        }
+        bool SlotExists(int32_t slot) const override { return slots.contains(slot); }
+        StatusCode DeleteSlotSave(int32_t slot) override {
+            slots.erase(slot);
+            return StatusCode::kOk;
+        }
+        std::unordered_map<int32_t, std::vector<uint8_t>> slots;
+    };
+
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    auto push_str = [&](const std::string& s) {
+        code.push_back(0x0e);
+        code.push_back(static_cast<uint8_t>(s.size() + 1u));
+        code.insert(code.end(), s.begin(), s.end());
+        code.push_back('\0');
+    };
+    auto push_i32 = [&](int32_t v) {
+        code.push_back(0x0a);
+        const auto u = static_cast<uint32_t>(v);
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>((u >> (i * 8)) & 0xFFu));
+        }
+    };
+
+    code.insert(code.end(), {0x01, 0, 0});  // initstack 0, 0
+
+    // 1. Backlog voice integer ID (WhiteEternity.hcb 0x05c3fc & 0x09fca0):
+    code.insert(code.end(), {0x0c, 0});
+    push_str("Hazuki");
+    push_sc(0);
+    code.insert(code.end(), {0x0c, 1});
+    push_str("Hello");
+    push_sc(0);
+    code.insert(code.end(), {0x0c, 2});
+    push_i32(12345);
+    push_sc(0);
+    code.insert(code.end(), {0x08, 0x08});
+    push_sc(0);
+
+    code.insert(code.end(), {0x0c, 2});  // audio slot 2 (G[217])
+    push_str("voice/");
+    code.insert(code.end(), {0x0c, 2, 0x0c, 0});  // HistoryGet(2, 0) -> Int(12345)
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x0c, 9});  // PUSHTEMP, PUSHI 9 -> IntToText(12345, 9)
+    push_sc(2);
+    code.insert(code.end(), {0x14, 0x1a});  // "voice/" + "000012345"
+    push_sc(3);                             // AudioLoad(2, "voice/000012345")
+    code.insert(code.end(), {0x0c, 2, 0x08});
+    push_sc(4);  // AudioPlay(2, false)
+
+    // 2. PrimSet* Null -> kMotionKeepCurrent (WhiteEternity.hcb 0x05d418 HIDE mode!)
+    code.insert(code.end(), {0x0b, 191, 0, 0x0c, 0, 0x08});  // PrimSetRS(191, 0, Null)
+    push_sc(5);
+    code.insert(code.end(), {0x0c, 52, 0x08, 0x0b, 0xE8, 0x03, 0x0b, 0xE8, 0x03});
+    push_sc(6);  // PrimSetRS2(52, Null, 1000, 1000)
+    code.insert(code.end(), {0x0b, 0xDC, 0x09, 0x08, 0x0c, 99});  // PrimSetXY(2524, Null, 99)
+    push_sc(7);
+    code.insert(code.end(), {0x0c, 92, 0x0c, 50, 0x08});  // PrimSetWH(92, 50, Null)
+    push_sc(8);
+
+    // 3. AudioSilentOn(3) / SoundSilentOn(5) + SaveCreate/SaveWrite -> Load audio_blob restore!
+    code.insert(code.end(), {0x0c, 3});
+    push_sc(9);
+    code.insert(code.end(), {0x0c, 5});
+    push_sc(10);
+    code.insert(code.end(), {0x0c, 3, 0x08});  // SaveCreate(3, Null)
+    push_sc(11);
+    push_sc(12);  // ThreadNext() -> captures audio_blob
+    code.insert(code.end(), {0x0c, 1});
+    push_sc(13);  // SaveWrite(1)
+    code.insert(code.end(), {0x0c, 1});
+    push_sc(14);  // Load(1) -> restores audio_blob!
+    code.push_back(0x04);
+
+    const auto bin = BuildSyntheticHcb(code, 4,
+                                       {{2, "HistorySet"},
+                                        {2, "HistoryGet"},
+                                        {2, "IntToText"},
+                                        {2, "AudioLoad"},
+                                        {2, "AudioPlay"},
+                                        {3, "PrimSetRS"},
+                                        {4, "PrimSetRS2"},
+                                        {3, "PrimSetXY"},
+                                        {3, "PrimSetWH"},
+                                        {1, "AudioSilentOn"},
+                                        {1, "SoundSilentOn"},
+                                        {2, "SaveCreate"},
+                                        {0, "ThreadNext"},
+                                        {1, "SaveWrite"},
+                                        {1, "Load"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockRenderBackend render;
+    MockAudioBackend audio;
+    audio.serialized_audio = {'W', 'E', 'A', 'U', 1, 2, 3, 4};
+    MemSaveBackend save;
+    FvpVm vm(&prog, VmBackends{.render = &render, .audio = &audio, .save = &save});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    ASSERT_TRUE(vm.StepFrame(16));
+    ASSERT_EQ(audio.audio_loads.size(), 1u);
+    EXPECT_EQ(audio.audio_loads[0], std::make_pair(2, std::string("voice/000012345")));
+    ASSERT_EQ(audio.audio_plays.size(), 1u);
+    EXPECT_EQ(audio.audio_plays[0], std::make_pair(2, false));
+
+    EXPECT_EQ(render.last_prim_rs, std::make_tuple(191, 0, kMotionKeepCurrent));
+    EXPECT_EQ(render.last_prim_rs2, std::make_tuple(52, kMotionKeepCurrent, 1000, 1000));
+    EXPECT_EQ(render.last_prim_xy, std::make_tuple(2524, kMotionKeepCurrent, 99));
+    EXPECT_EQ(render.last_prim_wh, std::make_tuple(92, 50, kMotionKeepCurrent));
+    EXPECT_EQ(audio.last_audio_silent_slot, 3);
+    EXPECT_EQ(audio.last_sound_silent_slot, 5);
+
+    // Frame 2: SaveWrite(1) then Load(1) restores audio_blob cleanly!
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(audio.restored_audio, audio.serialized_audio);
 }
 
 }  // namespace
