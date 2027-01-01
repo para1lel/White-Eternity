@@ -735,9 +735,9 @@ TEST(FvpVmTest, SaveCreateThreadNextWriteDataAndLoadResumesWithTempTrue) {
     //     G[5] = SaveData(7, 1, Null)   -> year (>= 2024)
     //     G[6] = SaveData(8, 1, Null)   -> month (1..12)
     //     G[7] = SaveData(9, 1, Null)   -> day (1..31)
-    //     G[8] = SaveData(10, 1, Null)  -> hour (0..23)
-    //     G[9] = SaveData(11, 1, Null)  -> min (0..59)
-    //     G[12] = SaveData(12, 1, Null) -> sec (0..59)
+    //     G[8] = SaveData(10, 1, Null)  -> wDayOfWeek (0..6)
+    //     G[9] = SaveData(11, 1, Null)  -> hour (0..23)
+    //     G[12] = SaveData(12, 1, Null) -> min (0..59)
     //     Load(1)                       -> restores Day 1 snapshot (G[10]=77, PC right after
     //                                      ThreadNext, temp=Bool(true)) and stops Frame 2!
     //   Frame 3 (restored):
@@ -922,20 +922,22 @@ TEST(FvpVmTest, SaveCreateThreadNextWriteDataAndLoadResumesWithTempTrue) {
     ASSERT_EQ(qvm.Reset(), StatusCode::kOk);
     (void)qvm.StepFrame(16);
 
+    SlotSaveData persisted_snap;
+    ASSERT_EQ(SaveFormat::ParseSlotSave(mem_save.slots.at(1), persisted_snap), StatusCode::kOk);
+    ASSERT_GT(persisted_snap.timestamp_unix, 0u);
+    const auto saved_tt = static_cast<std::time_t>(persisted_snap.timestamp_unix);
+    std::tm expected_tm{};
+    ASSERT_NE(localtime_r(&saved_tt, &expected_tm), nullptr);
+
     EXPECT_TRUE(FvpVm::IsTruthy(qvm.GetGlobal(0)));
     EXPECT_EQ(qvm.ResolveRawString(qvm.GetGlobal(1)), "Day1Title");
     EXPECT_EQ(qvm.ResolveRawString(qvm.GetGlobal(2)), "Day1Extra");
-    EXPECT_GE(qvm.GetGlobalInt(3), 2024);
-    EXPECT_GE(qvm.GetGlobalInt(4), 1);
-    EXPECT_LE(qvm.GetGlobalInt(4), 12);
-    EXPECT_GE(qvm.GetGlobalInt(5), 1);
-    EXPECT_LE(qvm.GetGlobalInt(5), 31);
-    EXPECT_GE(qvm.GetGlobalInt(6), 0);
-    EXPECT_LE(qvm.GetGlobalInt(6), 23);
-    EXPECT_GE(qvm.GetGlobalInt(7), 0);
-    EXPECT_LE(qvm.GetGlobalInt(7), 59);
-    EXPECT_GE(qvm.GetGlobalInt(8), 0);
-    EXPECT_LE(qvm.GetGlobalInt(8), 59);
+    EXPECT_EQ(qvm.GetGlobalInt(3), expected_tm.tm_year + 1900);
+    EXPECT_EQ(qvm.GetGlobalInt(4), expected_tm.tm_mon + 1);
+    EXPECT_EQ(qvm.GetGlobalInt(5), expected_tm.tm_mday);
+    EXPECT_EQ(qvm.GetGlobalInt(6), expected_tm.tm_wday);  // cmd 10 = wDayOfWeek (0..6)
+    EXPECT_EQ(qvm.GetGlobalInt(7), expected_tm.tm_hour);  // cmd 11 = wHour (0..23)
+    EXPECT_EQ(qvm.GetGlobalInt(8), expected_tm.tm_min);   // cmd 12 = wMinute (0..59)
 }
 
 }  // namespace

@@ -917,7 +917,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
                 case 9:
                 case 10:
                 case 11:
-                case 12: {  // Year / Month / Day / Hour / Min / Sec (-1 if missing)
+                case 12: {  // Windows SYSTEMTIME: Year / Month / Day / DayOfWeek / Hour / Min
                     SlotSaveData snap;
                     if (load_slot(snap) && snap.timestamp_unix > 0u) {
                         const auto tt = static_cast<std::time_t>(snap.timestamp_unix);
@@ -931,11 +931,11 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
                             else if (cmd == 9)
                                 val = tm_buf.tm_mday;
                             else if (cmd == 10)
-                                val = tm_buf.tm_hour;
+                                val = tm_buf.tm_wday;
                             else if (cmd == 11)
-                                val = tm_buf.tm_min;
+                                val = tm_buf.tm_hour;
                             else if (cmd == 12)
-                                val = tm_buf.tm_sec;
+                                val = tm_buf.tm_min;
                             t.temp = MakeInt(val);
                             return;
                         }
