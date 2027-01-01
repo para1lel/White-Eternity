@@ -448,6 +448,30 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     scene.ClearRedrawFlag();
     EXPECT_FALSE(scene.HasActiveAnimations());
     EXPECT_FALSE(scene.NeedsRedraw());
+
+    // PrimHit test: tile #11 is at (100+200, 50+100) = (300, 150) with size (400, 200)
+    EXPECT_TRUE(scene.PrimHit(11, false, 350, 200));
+    EXPECT_FALSE(scene.PrimHit(11, false, 10, 10));
+    EXPECT_FALSE(scene.PrimHit(500, false, 500, 500));  // Detached prim never hits
+    EXPECT_FALSE(scene.PrimHit(11, false, -1, -1));     // Cursor outside screen
+
+    // Motion* kMotionKeepCurrent preserves current prim value & MotionMoveS2 uses (from_sx, to_sx,
+    // from_sy, to_sy)
+    scene.PrimSetAlpha(11, 200);
+    scene.MotionAlpha(11, kMotionKeepCurrent, 0, 200, 0, 0);
+    scene.TickAnimations(100);
+    EXPECT_EQ(scene.GetPrimitive(11)->alpha, 100);  // Faded 200 -> 100, NOT 0 -> 0!
+    scene.TickAnimations(-1);
+    EXPECT_EQ(scene.GetPrimitive(11)->alpha, 0);
+
+    scene.PrimSetRS2(11, 0, 1000, 1000);
+    scene.MotionMoveS2(11, kMotionKeepCurrent, 2000, kMotionKeepCurrent, 1500, 200, 0, 0);
+    scene.TickAnimations(100);
+    EXPECT_EQ(scene.GetPrimitive(11)->scale_x_1000, 1500);
+    EXPECT_EQ(scene.GetPrimitive(11)->scale_y_1000, 1250);
+    scene.TickAnimations(-1);
+    EXPECT_EQ(scene.GetPrimitive(11)->scale_x_1000, 2000);
+    EXPECT_EQ(scene.GetPrimitive(11)->scale_y_1000, 1500);
 }
 
 }  // namespace

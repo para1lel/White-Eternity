@@ -253,7 +253,8 @@ class SceneState final : public IRenderBackend {
     void PrimGroupOut(int32_t prim_id) override;
     void PrimExitGroup(int32_t prim_id) override;
     void PrimGroupMove(int32_t prim_id, int32_t target_parent_id) override;
-    void PrimHit(int32_t prim_id, bool enable) override;
+    [[nodiscard]] bool PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x,
+                               int32_t curs_y) const override;
 
     void MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms, int32_t ease,
                      int32_t loop) override;
@@ -274,8 +275,8 @@ class SceneState final : public IRenderBackend {
     void MotionMoveRStop(int32_t prim_id) override;
     [[nodiscard]] bool MotionMoveRTest(int32_t prim_id) const override;
 
-    void MotionMoveS2(int32_t prim_id, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
-                      int32_t dur_ms, int32_t ease, int32_t loop) override;
+    void MotionMoveS2(int32_t prim_id, int32_t from_sx, int32_t to_sx, int32_t from_sy,
+                      int32_t to_sy, int32_t dur_ms, int32_t ease, int32_t loop) override;
     void MotionMoveS2Stop(int32_t prim_id) override;
     [[nodiscard]] bool MotionMoveS2Test(int32_t prim_id) const override;
 

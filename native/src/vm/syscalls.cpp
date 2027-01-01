@@ -202,6 +202,10 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
     auto* vid = backends_.video;
     auto* inp = backends_.input;
 
+    auto motion_val = [](RawFvpValue v) noexcept -> int32_t {
+        return v.tag == static_cast<uint8_t>(ValueTag::kNull) ? kMotionKeepCurrent : AsInt(v);
+    };
+
     switch (op) {
         // ---- Audio (BGM / BGM2 / Voice / Voice_SV) ----
         case SyscallOp::kAudioLoad:
@@ -351,9 +355,13 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kPrimGroupOut:
             if (ren != nullptr) ren->PrimGroupOut(AsInt(a[0]));
             return;
-        case SyscallOp::kPrimHit:
-            if (ren != nullptr) ren->PrimHit(AsInt(a[0]), IsTruthy(a[1]));
+        case SyscallOp::kPrimHit: {
+            const bool curs_in = inp != nullptr && inp->InputGetCursIn();
+            const int32_t cx = curs_in ? inp->InputGetCursX() : -1;
+            const int32_t cy = curs_in ? inp->InputGetCursY() : -1;
+            t.temp = MakeBool(ren != nullptr && ren->PrimHit(AsInt(a[0]), IsTruthy(a[1]), cx, cy));
             return;
+        }
         case SyscallOp::kPrimSetAlpha:
             if (ren != nullptr) ren->PrimSetAlpha(AsInt(a[0]), AsInt(a[1]));
             return;
@@ -417,8 +425,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         // ---- Motions / Dissolve / Snow / V3D ----
         case SyscallOp::kMotionAlpha:
             if (ren != nullptr) {
-                ren->MotionAlpha(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
-                                 AsInt(a[5]));
+                ren->MotionAlpha(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
+                                 AsInt(a[4]), AsInt(a[5]));
             }
             return;
         case SyscallOp::kMotionAlphaStop:
@@ -438,8 +446,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kMotionMove:
             if (ren != nullptr) {
-                ren->MotionMove(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
-                                AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+                ren->MotionMove(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), motion_val(a[3]),
+                                motion_val(a[4]), AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
             }
             return;
         case SyscallOp::kMotionMoveStop:
@@ -450,8 +458,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kMotionMoveR:
             if (ren != nullptr) {
-                ren->MotionMoveR(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
-                                 AsInt(a[5]));
+                ren->MotionMoveR(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
+                                 AsInt(a[4]), AsInt(a[5]));
             }
             return;
         case SyscallOp::kMotionMoveRStop:
@@ -462,8 +470,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kMotionMoveS2:
             if (ren != nullptr) {
-                ren->MotionMoveS2(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
-                                  AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+                ren->MotionMoveS2(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), motion_val(a[3]),
+                                  motion_val(a[4]), AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
             }
             return;
         case SyscallOp::kMotionMoveS2Stop:
@@ -474,8 +482,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kMotionMoveZ:
             if (ren != nullptr) {
-                ren->MotionMoveZ(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]), AsInt(a[4]),
-                                 AsInt(a[5]));
+                ren->MotionMoveZ(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
+                                 AsInt(a[4]), AsInt(a[5]));
             }
             return;
         case SyscallOp::kMotionMoveZStop:

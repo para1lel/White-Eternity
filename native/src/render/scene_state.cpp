@@ -696,11 +696,143 @@ void SceneState::PrimGroupMove(int32_t prim_id, int32_t target_parent_id) {
     PrimGroupIn(prim_id, target_parent_id);
 }
 
-void SceneState::PrimHit(int32_t prim_id, bool enable) {
-    if (!ValidPrim(prim_id)) {
-        return;
+bool SceneState::PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x, int32_t curs_y) const {
+    if (!ValidPrim(prim_id) || curs_x < 0 || curs_y < 0) {
+        return false;
     }
-    prims_[static_cast<size_t>(prim_id)].hit_enabled = enable;
+
+    // Verify prim is attached to root 0 and every ancestor is visible; accumulate parent offset.
+    float parent_x = 0.0F;
+    float parent_y = 0.0F;
+    bool reached_root = false;
+    int32_t cur = prim_id;
+    for (int depth = 0; depth < kMaxHierarchyDepth && ValidNode(cur); ++depth) {
+        const auto& node = prims_[static_cast<size_t>(cur)];
+        if (!node.visible) {
+            return false;
+        }
+        if (cur == 0) {
+            parent_x += static_cast<float>(node.x);
+            parent_y += static_cast<float>(node.y);
+            reached_root = true;
+            break;
+        }
+        if (cur != prim_id) {
+            parent_x += static_cast<float>(node.x);
+            parent_y += static_cast<float>(node.y);
+        }
+        cur = node.parent_id;
+    }
+    if (!reached_root) {
+        return false;
+    }
+
+    const auto& p = prims_[static_cast<size_t>(prim_id)];
+    if (p.kind == PrimKind::kNull || p.kind == PrimKind::kGroup || p.kind == PrimKind::kSnow) {
+        return false;
+    }
+
+    float z_scale = 1.0F;
+    float cam_dx = 0.0F;
+    float cam_dy = 0.0F;
+    if (p.z > 0) {
+        const float z_depth = static_cast<float>(p.z) - camera_.z;
+        z_scale = (z_depth > 50.0F) ? (1000.0F / z_depth) : 1.0F;
+        cam_dx = -camera_.x * z_scale;
+        cam_dy = -camera_.y * z_scale;
+    }
+
+    float base_x = parent_x + static_cast<float>(p.x) + cam_dx;
+    float base_y = parent_y + static_cast<float>(p.y) + cam_dy;
+    auto ox = static_cast<float>(p.ox);
+    auto oy = static_cast<float>(p.oy);
+    float w = 0.0F;
+    float h = 0.0F;
+    std::shared_ptr<const DecodedImage> img;
+
+    if (p.kind == PrimKind::kSprite) {
+        if (p.slot_id == kMovieSpriteSlot) {
+            w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(kVirtualWidth);
+            h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(kVirtualHeight);
+        } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
+            if (gs->image && !gs->image->Empty()) {
+                img = gs->image;
+                const auto img_ox = static_cast<float>(img->offset_x);
+                const auto img_oy = static_cast<float>(img->offset_y);
+                base_x += img_ox;
+                base_y += img_oy;
+                if (p.ox != 0 || p.oy != 0) {
+                    ox -= img_ox;
+                    oy -= img_oy;
+                }
+                w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(img->width);
+                h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(img->height);
+            }
+        }
+    } else if (p.kind == PrimKind::kParts) {
+        if (const PartsSlot* ps = GetPartsSlot(p.slot_id)) {
+            if (ps->current_image && !ps->current_image->Empty()) {
+                img = ps->current_image;
+                const auto img_ox = static_cast<float>(img->offset_x);
+                const auto img_oy = static_cast<float>(img->offset_y);
+                base_x += img_ox;
+                base_y += img_oy;
+                if (p.ox != 0 || p.oy != 0) {
+                    ox -= img_ox;
+                    oy -= img_oy;
+                }
+                w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(img->width);
+                h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(img->height);
+            }
+        }
+    } else if (p.kind == PrimKind::kTile) {
+        w = static_cast<float>(p.w);
+        h = static_cast<float>(p.h);
+    } else if (p.kind == PrimKind::kText) {
+        if (const TextBuffer* tb = text_.GetBuffer(p.slot_id)) {
+            w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(tb->width);
+            h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(tb->height);
+        }
+    }
+
+    if (w <= 0.0F || h <= 0.0F) {
+        return false;
+    }
+
+    const float scale_x = (static_cast<float>(p.scale_x_1000) / 1000.0F) * z_scale;
+    const float scale_y = (static_cast<float>(p.scale_y_1000) / 1000.0F) * z_scale;
+    if (std::abs(scale_x) < 1e-4F || std::abs(scale_y) < 1e-4F) {
+        return false;
+    }
+
+    float dx = static_cast<float>(curs_x) - (base_x + ox);
+    float dy = static_cast<float>(curs_y) - (base_y + oy);
+    if (p.rot_deg10 != 0) {
+        const float rad =
+            -(static_cast<float>(p.rot_deg10) / 10.0F) * (std::numbers::pi_v<float> / 180.0F);
+        const float c = std::cos(rad);
+        const float s = std::sin(rad);
+        const float rx = dx * c - dy * s;
+        const float ry = dx * s + dy * c;
+        dx = rx;
+        dy = ry;
+    }
+
+    const float local_x = (dx / scale_x) + ox;
+    const float local_y = (dy / scale_y) + oy;
+    if (local_x < 0.0F || local_x >= w || local_y < 0.0F || local_y >= h) {
+        return false;
+    }
+
+    if (alpha_test && img && img->format == PixelFormat::kRgba8 && !img->Empty()) {
+        const int32_t ix = std::clamp(static_cast<int32_t>(std::floor(local_x)) + p.u, 0,
+                                      static_cast<int32_t>(img->width) - 1);
+        const int32_t iy = std::clamp(static_cast<int32_t>(std::floor(local_y)) + p.v, 0,
+                                      static_cast<int32_t>(img->height) - 1);
+        const size_t px_off = (static_cast<size_t>(iy) * img->width + static_cast<size_t>(ix)) * 4U;
+        return img->pixels[px_off + 3U] > 0U;
+    }
+    return true;
 }
 
 void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms,
@@ -709,10 +841,12 @@ void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int3
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.alpha = std::clamp(from_a, 0, 255);
+    const int32_t start_a = (from_a == kMotionKeepCurrent) ? p.alpha : from_a;
+    const int32_t end_a = (to_a == kMotionKeepCurrent) ? p.alpha : to_a;
+    p.alpha = std::clamp(start_a, 0, 255);
     p.motion_alpha = MotionChannel{.active = true,
-                                   .from_a = static_cast<float>(from_a),
-                                   .to_a = static_cast<float>(to_a),
+                                   .from_a = static_cast<float>(start_a),
+                                   .to_a = static_cast<float>(end_a),
                                    .from_b = 0.0F,
                                    .to_b = 0.0F,
                                    .elapsed_ms = 0,
@@ -720,7 +854,7 @@ void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int3
                                    .ease = ease,
                                    .loop = loop};
     if (dur_ms <= 0) {
-        p.alpha = std::clamp(to_a, 0, 255);
+        p.alpha = std::clamp(end_a, 0, 255);
         p.motion_alpha.active = false;
     }
     dirty_ = true;
@@ -765,20 +899,24 @@ void SceneState::MotionMove(int32_t prim_id, int32_t x0, int32_t y0, int32_t x1,
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.x = x0;
-    p.y = y0;
+    const int32_t sx = (x0 == kMotionKeepCurrent) ? p.x : x0;
+    const int32_t sy = (y0 == kMotionKeepCurrent) ? p.y : y0;
+    const int32_t ex = (x1 == kMotionKeepCurrent) ? p.x : x1;
+    const int32_t ey = (y1 == kMotionKeepCurrent) ? p.y : y1;
+    p.x = sx;
+    p.y = sy;
     p.motion_move = MotionChannel{.active = true,
-                                  .from_a = static_cast<float>(x0),
-                                  .to_a = static_cast<float>(x1),
-                                  .from_b = static_cast<float>(y0),
-                                  .to_b = static_cast<float>(y1),
+                                  .from_a = static_cast<float>(sx),
+                                  .to_a = static_cast<float>(ex),
+                                  .from_b = static_cast<float>(sy),
+                                  .to_b = static_cast<float>(ey),
                                   .elapsed_ms = 0,
                                   .duration_ms = dur_ms,
                                   .ease = ease,
                                   .loop = loop};
     if (dur_ms <= 0) {
-        p.x = x1;
-        p.y = y1;
+        p.x = ex;
+        p.y = ey;
         p.motion_move.active = false;
     }
     dirty_ = true;
@@ -800,10 +938,12 @@ void SceneState::MotionMoveR(int32_t prim_id, int32_t from_r, int32_t to_r, int3
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.rot_deg10 = from_r;
+    const int32_t sr = (from_r == kMotionKeepCurrent) ? p.rot_deg10 : from_r;
+    const int32_t er = (to_r == kMotionKeepCurrent) ? p.rot_deg10 : to_r;
+    p.rot_deg10 = sr;
     p.motion_rot = MotionChannel{.active = true,
-                                 .from_a = static_cast<float>(from_r),
-                                 .to_a = static_cast<float>(to_r),
+                                 .from_a = static_cast<float>(sr),
+                                 .to_a = static_cast<float>(er),
                                  .from_b = 0.0F,
                                  .to_b = 0.0F,
                                  .elapsed_ms = 0,
@@ -811,7 +951,7 @@ void SceneState::MotionMoveR(int32_t prim_id, int32_t from_r, int32_t to_r, int3
                                  .ease = ease,
                                  .loop = loop};
     if (dur_ms <= 0) {
-        p.rot_deg10 = to_r;
+        p.rot_deg10 = er;
         p.motion_rot.active = false;
     }
     dirty_ = true;
@@ -827,26 +967,30 @@ bool SceneState::MotionMoveRTest(int32_t prim_id) const {
     return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_rot.active;
 }
 
-void SceneState::MotionMoveS2(int32_t prim_id, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
-                              int32_t dur_ms, int32_t ease, int32_t loop) {
+void SceneState::MotionMoveS2(int32_t prim_id, int32_t from_sx, int32_t to_sx, int32_t from_sy,
+                              int32_t to_sy, int32_t dur_ms, int32_t ease, int32_t loop) {
     if (!ValidPrim(prim_id)) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.scale_x_1000 = sx0;
-    p.scale_y_1000 = sy0;
+    const int32_t ssx = (from_sx == kMotionKeepCurrent) ? p.scale_x_1000 : from_sx;
+    const int32_t esx = (to_sx == kMotionKeepCurrent) ? p.scale_x_1000 : to_sx;
+    const int32_t ssy = (from_sy == kMotionKeepCurrent) ? p.scale_y_1000 : from_sy;
+    const int32_t esy = (to_sy == kMotionKeepCurrent) ? p.scale_y_1000 : to_sy;
+    p.scale_x_1000 = ssx;
+    p.scale_y_1000 = ssy;
     p.motion_scale = MotionChannel{.active = true,
-                                   .from_a = static_cast<float>(sx0),
-                                   .to_a = static_cast<float>(sx1),
-                                   .from_b = static_cast<float>(sy0),
-                                   .to_b = static_cast<float>(sy1),
+                                   .from_a = static_cast<float>(ssx),
+                                   .to_a = static_cast<float>(esx),
+                                   .from_b = static_cast<float>(ssy),
+                                   .to_b = static_cast<float>(esy),
                                    .elapsed_ms = 0,
                                    .duration_ms = dur_ms,
                                    .ease = ease,
                                    .loop = loop};
     if (dur_ms <= 0) {
-        p.scale_x_1000 = sx1;
-        p.scale_y_1000 = sy1;
+        p.scale_x_1000 = esx;
+        p.scale_y_1000 = esy;
         p.motion_scale.active = false;
     }
     dirty_ = true;
@@ -868,10 +1012,12 @@ void SceneState::MotionMoveZ(int32_t prim_id, int32_t from_z, int32_t to_z, int3
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.z = from_z;
+    const int32_t sz = (from_z == kMotionKeepCurrent) ? p.z : from_z;
+    const int32_t ez = (to_z == kMotionKeepCurrent) ? p.z : to_z;
+    p.z = sz;
     p.motion_z = MotionChannel{.active = true,
-                               .from_a = static_cast<float>(from_z),
-                               .to_a = static_cast<float>(to_z),
+                               .from_a = static_cast<float>(sz),
+                               .to_a = static_cast<float>(ez),
                                .from_b = 0.0F,
                                .to_b = 0.0F,
                                .elapsed_ms = 0,
@@ -879,7 +1025,7 @@ void SceneState::MotionMoveZ(int32_t prim_id, int32_t from_z, int32_t to_z, int3
                                .ease = ease,
                                .loop = loop};
     if (dur_ms <= 0) {
-        p.z = to_z;
+        p.z = ez;
         p.motion_z.active = false;
     }
     dirty_ = true;

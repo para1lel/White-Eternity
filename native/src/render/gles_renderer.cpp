@@ -141,13 +141,21 @@ layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
 
 uniform vec4 u_rect;
+uniform vec2 u_origin;
+uniform vec2 u_scale;
+uniform float u_rot_rad;
 uniform vec2 u_virtual;
 uniform mat4 u_st_matrix;
 
 out vec2 v_uv;
 
 void main() {
-    vec2 world = u_rect.xy + a_pos * u_rect.zw;
+    vec2 local = a_pos * u_rect.zw - u_origin;
+    local *= u_scale;
+    float c = cos(u_rot_rad);
+    float s = sin(u_rot_rad);
+    vec2 rotated = vec2(local.x * c - local.y * s, local.x * s + local.y * c);
+    vec2 world = u_rect.xy + u_origin + rotated;
     vec2 ndc = vec2(world.x / u_virtual.x * 2.0 - 1.0, 1.0 - world.y / u_virtual.y * 2.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
     // SurfaceTexture ST matrix expects bottom-left origin UV
@@ -444,6 +452,10 @@ void GlesRenderer::DrawTexturedQuad(uint32_t prog, uint32_t tex_id, bool is_exte
             1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
         };
         glUniform4f(glGetUniformLocation(prog, "u_rect"), x, y, w, h);
+        glUniform2f(glGetUniformLocation(prog, "u_origin"), ox, oy);
+        glUniform2f(glGetUniformLocation(prog, "u_scale"), sx, sy);
+        glUniform1f(glGetUniformLocation(prog, "u_rot_rad"),
+                    rot_deg * (std::numbers::pi_v<float> / 180.0F));
         glUniform2f(glGetUniformLocation(prog, "u_virtual"), static_cast<float>(kVirtualWidth),
                     static_cast<float>(kVirtualHeight));
         glUniformMatrix4fv(glGetUniformLocation(prog, "u_st_matrix"), 1, GL_FALSE,
@@ -515,8 +527,9 @@ void GlesRenderer::DrawSceneCommands(SceneState& scene, uint32_t external_video_
         if (cmd.kind == PrimKind::kSprite && cmd.is_movie_slot) {
             if (external_video_tex_id != 0) {
                 DrawTexturedQuad(prog_video_oes_, external_video_tex_id, true, cmd.x, cmd.y, cmd.w,
-                                 cmd.h, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F,
-                                 1.0F, 1.0F, cmd.alpha, cmd.blend, video_st_matrix);
+                                 cmd.h, 0.0F, 0.0F, 1.0F, 1.0F, cmd.ox, cmd.oy, cmd.rot_deg,
+                                 cmd.scale_x, cmd.scale_y, 1.0F, 1.0F, 1.0F, cmd.alpha, cmd.blend,
+                                 video_st_matrix);
             }
             continue;
         }

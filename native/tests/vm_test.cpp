@@ -55,8 +55,20 @@ class MockRenderBackend final : public IRenderBackend {
     void PrimGroupOut(int32_t) override {}
     void PrimExitGroup(int32_t) override {}
     void PrimGroupMove(int32_t, int32_t) override {}
-    void PrimHit(int32_t, bool) override {}
-    void MotionAlpha(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) override {}
+    bool PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x, int32_t curs_y) const override {
+        last_prim_hit_id = prim_id;
+        last_prim_hit_alpha = alpha_test;
+        last_prim_hit_x = curs_x;
+        last_prim_hit_y = curs_y;
+        return prim_hit_result;
+    }
+    void MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms, int32_t,
+                     int32_t) override {
+        last_motion_alpha_prim = prim_id;
+        last_motion_alpha_from = from_a;
+        last_motion_alpha_to = to_a;
+        last_motion_alpha_dur = dur_ms;
+    }
     void MotionAlphaStop(int32_t) override {}
     bool MotionAlphaTest(int32_t) const override { return false; }
     void MotionAnim(int32_t, int32_t, int32_t, int32_t) override {}
@@ -132,6 +144,15 @@ class MockRenderBackend final : public IRenderBackend {
     std::vector<std::pair<int32_t, int32_t>> prim_sprts;
     std::vector<std::tuple<std::string, int32_t, std::string>> gaiji_loads;
     std::vector<std::pair<int32_t, std::string>> printed_texts;
+    bool prim_hit_result = false;
+    mutable int32_t last_prim_hit_id = -1;
+    mutable bool last_prim_hit_alpha = false;
+    mutable int32_t last_prim_hit_x = -999;
+    mutable int32_t last_prim_hit_y = -999;
+    int32_t last_motion_alpha_prim = -1;
+    int32_t last_motion_alpha_from = 0;
+    int32_t last_motion_alpha_to = 0;
+    int32_t last_motion_alpha_dur = 0;
 };
 
 class MockAudioBackend final : public IAudioBackend {
@@ -181,7 +202,7 @@ class MockInputBackend final : public IInputBackend {
         down = up = repeat = 0;
         wheel = 0;
     }
-    bool InputGetCursIn() const override { return true; }
+    bool InputGetCursIn() const override { return curs_in; }
     int32_t InputGetCursX() const override { return curs_x; }
     int32_t InputGetCursY() const override { return curs_y; }
     uint32_t InputGetDown() const override { return down; }
@@ -192,6 +213,7 @@ class MockInputBackend final : public IInputBackend {
     void ControlMask(int32_t) override {}
     void ControlPulse() override {}
 
+    bool curs_in = true;
     int32_t curs_x = 960;
     int32_t curs_y = 540;
     uint32_t down = 0;
@@ -414,6 +436,78 @@ TEST(FvpVmTest, RealWhiteEternityHcbBootToTitleDryRun) {
     EXPECT_GE(render.gaiji_loads.size(), 12u);
     EXPECT_EQ(render.gaiji_loads.size() % 12u, 0u);
     EXPECT_GT(render.graph_loads.size(), 5u);
+}
+
+TEST(FvpVmTest, PrimHitReturnsBoolAndMotionNullPassesKeepCurrent) {
+    // Syscall 0: PrimHit(2), Syscall 1: MotionAlpha(6)
+    std::vector<uint8_t> code;
+    code.push_back(0x01);  // initstack 0, 0
+    code.push_back(0);
+    code.push_back(0);
+    // PrimHit(52, 1) -> G[0] = temp
+    code.push_back(0x0c);
+    code.push_back(52);
+    code.push_back(0x09);  // push1
+    code.push_back(0x03);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0x14);  // pushtemp
+    code.push_back(0x15);  // popglobal 0
+    code.push_back(0);
+    code.push_back(0);
+    // MotionAlpha(210, Null, 0, 500, 0, 0)
+    code.push_back(0x0b);  // pushi16 210
+    code.push_back(210);
+    code.push_back(0);
+    code.push_back(0x08);  // push0 (Null -> kMotionKeepCurrent)
+    code.push_back(0x0c);  // pushi8 0
+    code.push_back(0);
+    code.push_back(0x0b);  // pushi16 500
+    code.push_back(0xF4);
+    code.push_back(0x01);
+    code.push_back(0x0c);
+    code.push_back(0);
+    code.push_back(0x0c);
+    code.push_back(0);
+    code.push_back(0x03);
+    code.push_back(1);
+    code.push_back(0);
+    code.push_back(0x04);  // ret
+
+    const auto bin = BuildSyntheticHcb(code, 4, {{2, "PrimHit"}, {6, "MotionAlpha"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockRenderBackend render;
+    MockInputBackend input;
+    render.prim_hit_result = true;
+    input.curs_in = true;
+    input.curs_x = 640;
+    input.curs_y = 360;
+
+    FvpVm vm(&prog, VmBackends{.render = &render, .input = &input});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+    ASSERT_TRUE(vm.StepFrame(16));
+
+    EXPECT_TRUE(FvpVm::IsTruthy(vm.GetGlobal(0)));
+    EXPECT_EQ(render.last_prim_hit_id, 52);
+    EXPECT_TRUE(render.last_prim_hit_alpha);
+    EXPECT_EQ(render.last_prim_hit_x, 640);
+    EXPECT_EQ(render.last_prim_hit_y, 360);
+
+    EXPECT_EQ(render.last_motion_alpha_prim, 210);
+    EXPECT_EQ(render.last_motion_alpha_from, kMotionKeepCurrent);
+    EXPECT_EQ(render.last_motion_alpha_to, 0);
+    EXPECT_EQ(render.last_motion_alpha_dur, 500);
+
+    // When cursor is out, PrimHit must receive (-1, -1).
+    input.curs_in = false;
+    render.prim_hit_result = false;
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_FALSE(FvpVm::IsTruthy(vm.GetGlobal(0)));
+    EXPECT_EQ(render.last_prim_hit_x, -1);
+    EXPECT_EQ(render.last_prim_hit_y, -1);
 }
 
 }  // namespace

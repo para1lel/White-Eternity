@@ -47,6 +47,9 @@ enum class InputBit : uint8_t {
 
 // Reserved sprite slot ID bound to the active Movie video texture (PrimSetSprt(292, -2, 0, 0)).
 inline constexpr int32_t kMovieSpriteSlot = -2;
+// Sentinel passed to Motion* syscalls when HCB passes Null (push0) meaning "keep current prim
+// value".
+inline constexpr int32_t kMotionKeepCurrent = INT32_MIN;
 inline constexpr uint32_t kMaxTextBuffers = 32;
 inline constexpr uint32_t kMaxSnowLayers = 2;
 
@@ -160,7 +163,8 @@ class IRenderBackend {
     virtual void PrimGroupOut(int32_t prim_id) = 0;
     virtual void PrimExitGroup(int32_t prim_id) = 0;
     virtual void PrimGroupMove(int32_t prim_id, int32_t target_parent_id) = 0;
-    virtual void PrimHit(int32_t prim_id, bool enable) = 0;
+    [[nodiscard]] virtual bool PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x,
+                                       int32_t curs_y) const = 0;
 
     // Primitive motions
     virtual void MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms,
@@ -182,8 +186,8 @@ class IRenderBackend {
     virtual void MotionMoveRStop(int32_t prim_id) = 0;
     [[nodiscard]] virtual bool MotionMoveRTest(int32_t prim_id) const = 0;
 
-    virtual void MotionMoveS2(int32_t prim_id, int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
-                              int32_t dur_ms, int32_t ease, int32_t loop) = 0;
+    virtual void MotionMoveS2(int32_t prim_id, int32_t from_sx, int32_t to_sx, int32_t from_sy,
+                              int32_t to_sy, int32_t dur_ms, int32_t ease, int32_t loop) = 0;
     virtual void MotionMoveS2Stop(int32_t prim_id) = 0;
     [[nodiscard]] virtual bool MotionMoveS2Test(int32_t prim_id) const = 0;
 
