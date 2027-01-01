@@ -79,6 +79,13 @@ void Engine::MountArchive(uint8_t priority, std::shared_ptr<WepkArchive> archive
 }
 
 void Engine::SetSavesDir(std::string saves_dir) {
+    if (vm_ != nullptr) {
+        // Never destroy save_backend_ while an active VM holds a raw pointer to it.
+        return;
+    }
+    if (save_backend_ != nullptr && config_.saves_dir == saves_dir) {
+        return;
+    }
     config_.saves_dir = std::move(saves_dir);
     if (!config_.saves_dir.empty()) {
         save_backend_ = std::make_unique<AndroidSaveBackend>(config_.saves_dir);

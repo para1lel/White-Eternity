@@ -136,14 +136,18 @@ TEST(EngineIntegrationTest, FullStackBootWithRealHcbPaksAndLxgwFont) {
         EXPECT_TRUE(engine.Scene().Text().IsFontLoaded());
     }
 
+    // Regression test: simulating Activity recreation calling SetSavesDir() while VM is live
+    // must NOT destroy save_backend_ (dangling pointer in FvpVm::backends_.save).
+    engine.SetSavesDir(tmp_saves.string());
+
     // Boot 120 frames through engine orchestration to title/intro state with zero errors.
     for (int f = 0; f < 120; ++f) {
         engine.Input().BeginFrame(static_cast<int64_t>(f) * 16);
         (void)engine.Tick(16.0);
         engine.Input().EndFrame();
     }
-
     ASSERT_NE(engine.Vm(), nullptr);
+    EXPECT_EQ(engine.Vm()->FlushGlobalSave(), we::StatusCode::kOk);
     EXPECT_EQ(engine.Vm()->Stats().unknown_opcodes, 0U);
     EXPECT_EQ(engine.Vm()->Stats().unhandled_syscalls, 0U);
     EXPECT_GT(engine.Vm()->Stats().instructions_executed, 10000U);
