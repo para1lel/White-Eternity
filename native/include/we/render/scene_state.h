@@ -36,8 +36,14 @@ struct MotionChannel {
     float to_b = 0.0F;
     int32_t elapsed_ms = 0;
     int32_t duration_ms = 0;
-    int32_t ease = 0;  // 0=linear, 1=ease-in, 2=ease-out, 3=ease-in-out
-    int32_t loop = 0;  // 0=one-shot, 1=loop, 2=ping-pong
+    int32_t ease =
+        1;  // Exe 0x423154: 1=linear, 2=in, 3=out, 4=in-out, 5=out-in; alpha: 0=lin,1=step
+    int32_t ignore_skip = 0;  // Exe [ch+0x5]: non-zero ignores negative Ctrl-skip dt (NEVER loops!)
+};
+
+struct AnimFrame {
+    int32_t graph_slot = 0;
+    int32_t duration_ms = 0;
 };
 
 struct Primitive {
@@ -72,10 +78,10 @@ struct Primitive {
     MotionChannel motion_z;
 
     bool anim_active = false;
-    int32_t anim_param1 = 0;
-    int32_t anim_param2 = 0;
-    int32_t anim_param3 = 0;
+    bool anim_loop = false;
+    size_t anim_index = 0;
     int32_t anim_elapsed_ms = 0;
+    std::vector<AnimFrame> anim_frames;
 };
 
 struct GraphSlot {
@@ -378,7 +384,8 @@ class SceneState final : public IRenderBackend {
                                       float parent_y, int32_t curs_x, int32_t curs_y,
                                       int depth) const noexcept;
     [[nodiscard]] static float ApplyEase(float t, int32_t ease) noexcept;
-    static bool StepChannel(MotionChannel& ch, int32_t dt_ms, float& out_a, float& out_b);
+    static bool StepChannel(MotionChannel& ch, int32_t dt_ms, bool is_alpha, float& out_a,
+                            float& out_b);
     void InitSnowParticles(SnowLayerState& layer);
 };
 

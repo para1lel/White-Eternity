@@ -426,10 +426,13 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
 
         // ---- Motions / Dissolve / Snow / V3D ----
+        // Per WhiteEternity_FHD.exe (0x43a8b0/0x43abd0/0x43ad30/0x43ae50/0x43af70):
+        // The last argument of MotionAlpha/Move/MoveR/MoveS2/MoveZ is `bool ignore_skip`
+        // checked via `cmp byte ptr [arg], 0` (IsTruthy), NEVER a loop mode.
         case SyscallOp::kMotionAlpha:
             if (ren != nullptr) {
                 ren->MotionAlpha(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
-                                 AsInt(a[4]), AsInt(a[5]));
+                                 AsInt(a[4]), IsTruthy(a[5]) ? 1 : 0);
             }
             return;
         case SyscallOp::kMotionAlphaStop:
@@ -439,7 +442,9 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             t.temp = MakeBool(ren != nullptr && ren->MotionAlphaTest(AsInt(a[0])));
             return;
         case SyscallOp::kMotionAnim:
-            if (ren != nullptr) ren->MotionAnim(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
+            if (ren != nullptr) {
+                ren->MotionAnim(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), motion_val(a[3]));
+            }
             return;
         case SyscallOp::kMotionAnimStop:
             if (ren != nullptr) ren->MotionAnimStop(AsInt(a[0]));
@@ -450,7 +455,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kMotionMove:
             if (ren != nullptr) {
                 ren->MotionMove(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), motion_val(a[3]),
-                                motion_val(a[4]), AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+                                motion_val(a[4]), AsInt(a[5]), AsInt(a[6]), IsTruthy(a[7]) ? 1 : 0);
             }
             return;
         case SyscallOp::kMotionMoveStop:
@@ -462,7 +467,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kMotionMoveR:
             if (ren != nullptr) {
                 ren->MotionMoveR(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
-                                 AsInt(a[4]), AsInt(a[5]));
+                                 AsInt(a[4]), IsTruthy(a[5]) ? 1 : 0);
             }
             return;
         case SyscallOp::kMotionMoveRStop:
@@ -474,7 +479,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kMotionMoveS2:
             if (ren != nullptr) {
                 ren->MotionMoveS2(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), motion_val(a[3]),
-                                  motion_val(a[4]), AsInt(a[5]), AsInt(a[6]), AsInt(a[7]));
+                                  motion_val(a[4]), AsInt(a[5]), AsInt(a[6]),
+                                  IsTruthy(a[7]) ? 1 : 0);
             }
             return;
         case SyscallOp::kMotionMoveS2Stop:
@@ -486,7 +492,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kMotionMoveZ:
             if (ren != nullptr) {
                 ren->MotionMoveZ(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
-                                 AsInt(a[4]), AsInt(a[5]));
+                                 AsInt(a[4]), IsTruthy(a[5]) ? 1 : 0);
             }
             return;
         case SyscallOp::kMotionMoveZStop:

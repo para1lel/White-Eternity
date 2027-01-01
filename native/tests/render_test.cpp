@@ -497,13 +497,64 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_EQ(scene.GetPrimitive(11)->alpha, 0);
 
     scene.PrimSetRS2(11, 0, 1000, 1000);
-    scene.MotionMoveS2(11, kMotionKeepCurrent, 2000, kMotionKeepCurrent, 1500, 200, 0, 0);
+    scene.MotionMoveS2(11, kMotionKeepCurrent, 2000, kMotionKeepCurrent, 1500, 200, 1, 0);
     scene.TickAnimations(100);
     EXPECT_EQ(scene.GetPrimitive(11)->scale_x_1000, 1500);
     EXPECT_EQ(scene.GetPrimitive(11)->scale_y_1000, 1250);
     scene.TickAnimations(-1);
     EXPECT_EQ(scene.GetPrimitive(11)->scale_x_1000, 2000);
     EXPECT_EQ(scene.GetPrimitive(11)->scale_y_1000, 1500);
+
+    // #120 regression: ignore_skip=1 (True in HCB) MUST finish one-shot and NEVER loop/oscillate,
+    // AND ease=3 is quad ease-out (System Menu circles MotionMove(..., 3, True) & EF_e08
+    // MotionMoveS2)!
+    scene.PrimSetXY(11, 0, 81);
+    scene.MotionMove(11, kMotionKeepCurrent, 81, 0, 0, 200, 3, 1);
+    // Negative Ctrl-skip dt with ignore_skip=1 advances normally (+100ms), NOT instant finish:
+    scene.TickAnimations(-100);
+    EXPECT_TRUE(scene.MotionMoveTest(11));
+    // Quad ease-out at t=0.5: e = 1 - (0.5)^2 = 0.75 -> y = round(81 * 0.25) = 20
+    EXPECT_EQ(scene.GetPrimitive(11)->y, 20);
+    // Completing duration MUST stop cleanly at y=0 and stay inactive on further ticks (NO bounce!):
+    scene.TickAnimations(100);
+    EXPECT_FALSE(scene.MotionMoveTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->y, 0);
+    scene.TickAnimations(500);
+    EXPECT_FALSE(scene.MotionMoveTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->y, 0);
+
+    // MotionAlpha type=1 holds from_a until completion then snaps to to_a (exe 0x42290c)
+    scene.PrimSetAlpha(11, 255);
+    scene.MotionAlpha(11, 255, 0, 200, 1, 1);
+    scene.TickAnimations(100);
+    EXPECT_TRUE(scene.MotionAlphaTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->alpha, 255);
+    scene.TickAnimations(100);
+    EXPECT_FALSE(scene.MotionAlphaTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->alpha, 0);
+
+    // MotionMoveS2 ignores out-of-range scale values (<100 or >10000) per exe 0x43b001
+    scene.PrimSetRS2(11, 0, 1000, 1000);
+    scene.MotionMoveS2(11, 0, 1100, 50, 20000, 200, 1, 1);
+    scene.TickAnimations(200);
+    EXPECT_FALSE(scene.MotionMoveS2Test(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->scale_x_1000, 1100);
+    EXPECT_EQ(scene.GetPrimitive(11)->scale_y_1000, 1000);  // Out-of-range kept current 1000!
+
+    // MotionAnim play-once (mode=2) & append (kMotionKeepCurrent) swaps slot_id and terminates
+    // cleanly
+    scene.PrimSetSprt(11, 100, 0, 0);
+    scene.MotionAnim(11, 101, 50, 2);
+    scene.MotionAnim(11, 102, 50, kMotionKeepCurrent);
+    EXPECT_TRUE(scene.MotionAnimTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->slot_id, 101);
+    scene.TickAnimations(50);
+    EXPECT_TRUE(scene.MotionAnimTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->slot_id, 102);
+    scene.TickAnimations(50);
+    EXPECT_FALSE(scene.MotionAnimTest(11));
+    EXPECT_EQ(scene.GetPrimitive(11)->slot_id, 102);
+    scene.PrimSetTile(11, 10, 200, 100, 400, 200);
 
     // 3D Z-projected 4K CG (yuki_e03a6): wh=3840x2160, xy=(0,0), op=(1920,1080), z=2000
     // -> z_scale=0.5, cmd.xy + cmd.op == (960, 540), projecting to exact [0..1920] x [0..1080]!

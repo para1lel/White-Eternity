@@ -14,7 +14,7 @@ namespace {
 
 constexpr int kMaxHierarchyDepth = 32;
 constexpr char kSceneSnapMagic[4] = {'W', 'E', 'S', 'C'};
-constexpr uint32_t kSceneSnapVersion = 1U;
+constexpr uint32_t kSceneSnapVersion = 2U;
 
 class BinaryWriter {
    public:
@@ -42,7 +42,7 @@ class BinaryWriter {
         WritePod(m.elapsed_ms);
         WritePod(m.duration_ms);
         WritePod(m.ease);
-        WritePod(m.loop);
+        WritePod(m.ignore_skip);
     }
     [[nodiscard]] std::vector<uint8_t> Take() && noexcept { return std::move(buf_); }
 
@@ -87,7 +87,7 @@ class BinaryReader {
     bool ReadMotion(MotionChannel& m) noexcept {
         return ReadBool(m.active) && ReadPod(m.from_a) && ReadPod(m.to_a) && ReadPod(m.from_b) &&
                ReadPod(m.to_b) && ReadPod(m.elapsed_ms) && ReadPod(m.duration_ms) &&
-               ReadPod(m.ease) && ReadPod(m.loop);
+               ReadPod(m.ease) && ReadPod(m.ignore_skip);
     }
 
    private:
@@ -181,46 +181,59 @@ const PartsSlot* SceneState::GetPartsSlot(int32_t slot) const noexcept {
 }
 
 float SceneState::ApplyEase(float t, int32_t ease) noexcept {
+    // Verified WhiteEternity_FHD.exe jump table 0x423154 (1..5):
     const float c = std::clamp(t, 0.0F, 1.0F);
     switch (ease) {
-        case 1:  // Ease-in (quadratic)
+        case 2:  // Quad Ease-In (0x422d25)
             return c * c;
-        case 2:  // Ease-out (quadratic)
+        case 3:  // Quad Ease-Out (0x422daf)
             return 1.0F - (1.0F - c) * (1.0F - c);
-        case 3:  // Ease-in-out (cosine)
-            return 0.5F - 0.5F * std::cos(c * std::numbers::pi_v<float>);
-        default:  // Linear
+        case 4:  // Quad Ease-In-Out (0x422e37)
+            return (c <= 0.5F) ? (2.0F * c * c) : (1.0F - 2.0F * (1.0F - c) * (1.0F - c));
+        case 5:  // Quad Ease-Out-In (0x422f8f)
+            return (c <= 0.5F) ? (0.5F - 2.0F * (0.5F - c) * (0.5F - c))
+                               : (0.5F + 2.0F * (c - 0.5F) * (c - 0.5F));
+        case 1:  // Linear (0x422cb6)
+        default:
             return c;
     }
 }
 
-bool SceneState::StepChannel(MotionChannel& ch, int32_t dt_ms, float& out_a, float& out_b) {
+bool SceneState::StepChannel(MotionChannel& ch, int32_t dt_ms, bool is_alpha, float& out_a,
+                             float& out_b) {
+    // Verified WhiteEternity_FHD.exe 0x422840 / 0x422ba0 / 0x427050 / 0x4235d0 / 0x427700:
+    // Motions are ALWAYS one-shot; ignore_skip only negates negative Ctrl-skip dt_ms.
     if (!ch.active) {
         return false;
     }
-    if (dt_ms < 0 || ch.duration_ms <= 0) {
+    int32_t step_ms = dt_ms;
+    if (ch.ignore_skip != 0 && step_ms < 0) {
+        step_ms = -step_ms;
+    }
+    if (step_ms < 0 || ch.duration_ms <= 0) {
         out_a = ch.to_a;
         out_b = ch.to_b;
         ch.active = false;
         return true;
     }
-    ch.elapsed_ms += dt_ms;
-    float t = static_cast<float>(ch.elapsed_ms) / static_cast<float>(ch.duration_ms);
-    if (t >= 1.0F) {
-        if (ch.loop == 1) {
-            ch.elapsed_ms %= ch.duration_ms;
-            t = static_cast<float>(ch.elapsed_ms) / static_cast<float>(ch.duration_ms);
-        } else if (ch.loop == 2) {
-            // Ping-pong
-            const int32_t period = ch.duration_ms * 2;
-            const int32_t mod = ch.elapsed_ms % period;
-            t = (mod <= ch.duration_ms)
-                    ? static_cast<float>(mod) / static_cast<float>(ch.duration_ms)
-                    : static_cast<float>(period - mod) / static_cast<float>(ch.duration_ms);
+    ch.elapsed_ms += step_ms;
+    if (ch.elapsed_ms >= ch.duration_ms) {
+        out_a = ch.to_a;
+        out_b = ch.to_b;
+        ch.active = false;
+        return true;
+    }
+    const float t = static_cast<float>(ch.elapsed_ms) / static_cast<float>(ch.duration_ms);
+    if (is_alpha) {
+        // Exe 0x42290c..0x422943: type 0 = linear, type 1 = hold from_a until finish.
+        if (ch.ease == 1) {
+            out_a = ch.from_a;
+            out_b = ch.from_b;
         } else {
-            t = 1.0F;
-            ch.active = false;
+            out_a = ch.from_a + (ch.to_a - ch.from_a) * t;
+            out_b = ch.from_b + (ch.to_b - ch.from_b) * t;
         }
+        return true;
     }
     const float e = ApplyEase(t, ch.ease);
     out_a = ch.from_a + (ch.to_a - ch.from_a) * e;
@@ -239,35 +252,65 @@ void SceneState::TickAnimations(int32_t dt_ms) {
         }
         float a = 0.0F;
         float b = 0.0F;
-        if (StepChannel(p.motion_alpha, dt_ms, a, b)) {
+        if (StepChannel(p.motion_alpha, dt_ms, true, a, b)) {
             p.alpha = std::clamp(static_cast<int32_t>(std::lround(a)), 0, 255);
             any_changed = true;
         }
-        if (StepChannel(p.motion_move, dt_ms, a, b)) {
+        if (StepChannel(p.motion_move, dt_ms, false, a, b)) {
             p.x = static_cast<int32_t>(std::lround(a));
             p.y = static_cast<int32_t>(std::lround(b));
             any_changed = true;
         }
-        if (StepChannel(p.motion_rot, dt_ms, a, b)) {
+        if (StepChannel(p.motion_rot, dt_ms, false, a, b)) {
             p.rot_deg10 = static_cast<int32_t>(std::lround(a));
             any_changed = true;
         }
-        if (StepChannel(p.motion_scale, dt_ms, a, b)) {
+        if (StepChannel(p.motion_scale, dt_ms, false, a, b)) {
             p.scale_x_1000 = static_cast<int32_t>(std::lround(a));
             p.scale_y_1000 = static_cast<int32_t>(std::lround(b));
             any_changed = true;
         }
-        if (StepChannel(p.motion_z, dt_ms, a, b)) {
+        if (StepChannel(p.motion_z, dt_ms, false, a, b)) {
             p.z = static_cast<int32_t>(std::lround(a));
             any_changed = true;
         }
         if (p.anim_active) {
-            if (dt_ms < 0) {
+            if (p.anim_frames.empty()) {
                 p.anim_active = false;
             } else {
-                p.anim_elapsed_ms += dt_ms;
+                // Exe 0x4229d0: MotionAnim always runs ignore-skip (negates negative dt_ms).
+                const int32_t step_ms = (dt_ms < 0) ? -dt_ms : dt_ms;
+                p.anim_elapsed_ms += step_ms;
+                const size_t max_hops = p.anim_frames.size() + 1U;
+                for (size_t hop = 0; hop < max_hops && p.anim_active; ++hop) {
+                    if (p.anim_index >= p.anim_frames.size()) {
+                        p.anim_index = 0;
+                    }
+                    const int32_t dur = std::max(1, p.anim_frames[p.anim_index].duration_ms);
+                    if (p.anim_elapsed_ms < dur) {
+                        break;
+                    }
+                    p.anim_elapsed_ms -= dur;
+                    if (p.anim_index + 1U < p.anim_frames.size()) {
+                        ++p.anim_index;
+                        p.slot_id = p.anim_frames[p.anim_index].graph_slot;
+                        any_changed = true;
+                    } else if (p.anim_loop) {
+                        p.anim_index = 0;
+                        p.slot_id = p.anim_frames[0].graph_slot;
+                        any_changed = true;
+                        if (p.anim_frames.size() == 1U) {
+                            p.anim_elapsed_ms %= dur;
+                            break;
+                        }
+                    } else {
+                        p.slot_id = p.anim_frames.back().graph_slot;
+                        p.anim_active = false;
+                        any_changed = true;
+                        break;
+                    }
+                }
             }
-            any_changed = true;
         }
     }
 
@@ -931,7 +974,7 @@ bool SceneState::PrimHit(int32_t prim_id, bool ignore_self_draw, int32_t curs_x,
 }
 
 void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms,
-                             int32_t ease, int32_t loop) {
+                             int32_t ease, int32_t ignore_skip) {
     if (!ValidPrim(prim_id)) {
         return;
     }
@@ -947,7 +990,7 @@ void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int3
                                    .elapsed_ms = 0,
                                    .duration_ms = dur_ms,
                                    .ease = ease,
-                                   .loop = loop};
+                                   .ignore_skip = ignore_skip};
     if (dur_ms <= 0) {
         p.alpha = std::clamp(end_a, 0, 255);
         p.motion_alpha.active = false;
@@ -965,22 +1008,40 @@ bool SceneState::MotionAlphaTest(int32_t prim_id) const {
     return ValidPrim(prim_id) && prims_[static_cast<size_t>(prim_id)].motion_alpha.active;
 }
 
-void SceneState::MotionAnim(int32_t prim_id, int32_t p1, int32_t p2, int32_t p3) {
+void SceneState::MotionAnim(int32_t prim_id, int32_t graph_slot, int32_t dur_ms, int32_t mode) {
     if (!ValidPrim(prim_id)) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    p.anim_active = true;
-    p.anim_param1 = p1;
-    p.anim_param2 = p2;
-    p.anim_param3 = p3;
-    p.anim_elapsed_ms = 0;
+    // Exe 0x43aa10 / 0x42d4e0: mode 0/1 = start looping queue, mode 2 = start play-once queue,
+    // Null (kMotionKeepCurrent) or other = append frame to active queue.
+    if (mode == 0 || mode == 1 || mode == 2) {
+        p.anim_frames.clear();
+        p.anim_frames.push_back(AnimFrame{.graph_slot = graph_slot, .duration_ms = dur_ms});
+        p.anim_loop = (mode != 2);
+        p.anim_index = 0;
+        p.anim_elapsed_ms = 0;
+        p.anim_active = true;
+        p.slot_id = graph_slot;
+    } else {
+        p.anim_frames.push_back(AnimFrame{.graph_slot = graph_slot, .duration_ms = dur_ms});
+        if (!p.anim_active && p.anim_frames.size() == 1U) {
+            p.anim_index = 0;
+            p.anim_elapsed_ms = 0;
+            p.anim_active = true;
+            p.slot_id = graph_slot;
+        }
+    }
     dirty_ = true;
 }
 
 void SceneState::MotionAnimStop(int32_t prim_id) {
     if (ValidPrim(prim_id)) {
-        prims_[static_cast<size_t>(prim_id)].anim_active = false;
+        auto& p = prims_[static_cast<size_t>(prim_id)];
+        p.anim_active = false;
+        p.anim_frames.clear();
+        p.anim_index = 0;
+        p.anim_elapsed_ms = 0;
     }
 }
 
@@ -989,7 +1050,7 @@ bool SceneState::MotionAnimTest(int32_t prim_id) const {
 }
 
 void SceneState::MotionMove(int32_t prim_id, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
-                            int32_t dur_ms, int32_t ease, int32_t loop) {
+                            int32_t dur_ms, int32_t ease, int32_t ignore_skip) {
     if (!ValidPrim(prim_id)) {
         return;
     }
@@ -1008,7 +1069,7 @@ void SceneState::MotionMove(int32_t prim_id, int32_t x0, int32_t y0, int32_t x1,
                                   .elapsed_ms = 0,
                                   .duration_ms = dur_ms,
                                   .ease = ease,
-                                  .loop = loop};
+                                  .ignore_skip = ignore_skip};
     if (dur_ms <= 0) {
         p.x = ex;
         p.y = ey;
@@ -1028,7 +1089,7 @@ bool SceneState::MotionMoveTest(int32_t prim_id) const {
 }
 
 void SceneState::MotionMoveR(int32_t prim_id, int32_t from_r, int32_t to_r, int32_t dur_ms,
-                             int32_t ease, int32_t loop) {
+                             int32_t ease, int32_t ignore_skip) {
     if (!ValidPrim(prim_id)) {
         return;
     }
@@ -1044,7 +1105,7 @@ void SceneState::MotionMoveR(int32_t prim_id, int32_t from_r, int32_t to_r, int3
                                  .elapsed_ms = 0,
                                  .duration_ms = dur_ms,
                                  .ease = ease,
-                                 .loop = loop};
+                                 .ignore_skip = ignore_skip};
     if (dur_ms <= 0) {
         p.rot_deg10 = er;
         p.motion_rot.active = false;
@@ -1063,15 +1124,19 @@ bool SceneState::MotionMoveRTest(int32_t prim_id) const {
 }
 
 void SceneState::MotionMoveS2(int32_t prim_id, int32_t from_sx, int32_t to_sx, int32_t from_sy,
-                              int32_t to_sy, int32_t dur_ms, int32_t ease, int32_t loop) {
+                              int32_t to_sy, int32_t dur_ms, int32_t ease, int32_t ignore_skip) {
     if (!ValidPrim(prim_id)) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    const int32_t ssx = (from_sx == kMotionKeepCurrent) ? p.scale_x_1000 : from_sx;
-    const int32_t esx = (to_sx == kMotionKeepCurrent) ? p.scale_x_1000 : to_sx;
-    const int32_t ssy = (from_sy == kMotionKeepCurrent) ? p.scale_y_1000 : from_sy;
-    const int32_t esy = (to_sy == kMotionKeepCurrent) ? p.scale_y_1000 : to_sy;
+    // Exe 0x43b001..0x43b056: values outside [100, 10000] keep current prim scale.
+    auto resolve_scale = [](int32_t v, int32_t cur) noexcept {
+        return (v == kMotionKeepCurrent || v < 100 || v > 10000) ? cur : v;
+    };
+    const int32_t ssx = resolve_scale(from_sx, p.scale_x_1000);
+    const int32_t esx = resolve_scale(to_sx, p.scale_x_1000);
+    const int32_t ssy = resolve_scale(from_sy, p.scale_y_1000);
+    const int32_t esy = resolve_scale(to_sy, p.scale_y_1000);
     p.scale_x_1000 = ssx;
     p.scale_y_1000 = ssy;
     p.motion_scale = MotionChannel{.active = true,
@@ -1082,7 +1147,7 @@ void SceneState::MotionMoveS2(int32_t prim_id, int32_t from_sx, int32_t to_sx, i
                                    .elapsed_ms = 0,
                                    .duration_ms = dur_ms,
                                    .ease = ease,
-                                   .loop = loop};
+                                   .ignore_skip = ignore_skip};
     if (dur_ms <= 0) {
         p.scale_x_1000 = esx;
         p.scale_y_1000 = esy;
@@ -1102,7 +1167,7 @@ bool SceneState::MotionMoveS2Test(int32_t prim_id) const {
 }
 
 void SceneState::MotionMoveZ(int32_t prim_id, int32_t from_z, int32_t to_z, int32_t dur_ms,
-                             int32_t ease, int32_t loop) {
+                             int32_t ease, int32_t ignore_skip) {
     if (!ValidPrim(prim_id)) {
         return;
     }
@@ -1118,7 +1183,7 @@ void SceneState::MotionMoveZ(int32_t prim_id, int32_t from_z, int32_t to_z, int3
                                .elapsed_ms = 0,
                                .duration_ms = dur_ms,
                                .ease = ease,
-                               .loop = loop};
+                               .ignore_skip = ignore_skip};
     if (dur_ms <= 0) {
         p.z = ez;
         p.motion_z.active = false;
@@ -1847,10 +1912,14 @@ std::vector<uint8_t> SceneState::SerializeSceneState() const {
         w.WriteMotion(p.motion_scale);
         w.WriteMotion(p.motion_z);
         w.WriteBool(p.anim_active);
-        w.WritePod(p.anim_param1);
-        w.WritePod(p.anim_param2);
-        w.WritePod(p.anim_param3);
+        w.WriteBool(p.anim_loop);
+        w.WritePod<uint32_t>(static_cast<uint32_t>(p.anim_index));
         w.WritePod(p.anim_elapsed_ms);
+        w.WritePod<uint32_t>(static_cast<uint32_t>(p.anim_frames.size()));
+        for (const auto& af : p.anim_frames) {
+            w.WritePod(af.graph_slot);
+            w.WritePod(af.duration_ms);
+        }
     }
 
     // 5. Virtual 3D camera
@@ -2067,12 +2136,22 @@ bool SceneState::RestoreSceneState(std::span<const uint8_t> blob) {
                 p.children.push_back(child);
             }
         }
+        uint32_t anim_idx_raw = 0;
+        uint32_t anim_frame_count = 0;
         if (!r.ReadMotion(p.motion_alpha) || !r.ReadMotion(p.motion_move) ||
             !r.ReadMotion(p.motion_rot) || !r.ReadMotion(p.motion_scale) ||
-            !r.ReadMotion(p.motion_z) || !r.ReadBool(p.anim_active) || !r.ReadPod(p.anim_param1) ||
-            !r.ReadPod(p.anim_param2) || !r.ReadPod(p.anim_param3) ||
-            !r.ReadPod(p.anim_elapsed_ms)) {
+            !r.ReadMotion(p.motion_z) || !r.ReadBool(p.anim_active) || !r.ReadBool(p.anim_loop) ||
+            !r.ReadPod(anim_idx_raw) || !r.ReadPod(p.anim_elapsed_ms) ||
+            !r.ReadPod(anim_frame_count) || anim_frame_count > 1024U) {
             return false;
+        }
+        p.anim_index = anim_idx_raw;
+        p.anim_frames.resize(anim_frame_count);
+        for (uint32_t f = 0; f < anim_frame_count; ++f) {
+            if (!r.ReadPod(p.anim_frames[f].graph_slot) ||
+                !r.ReadPod(p.anim_frames[f].duration_ms)) {
+                return false;
+            }
         }
     }
 
