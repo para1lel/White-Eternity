@@ -22,8 +22,10 @@ class MainActivity : GameActivity() {
         val savesDir = File(filesDir, "saves").apply { mkdirs() }
         nativeConfigureRuntime(savesDir.absolutePath, videoBridge)
 
-        for (mount in assetMount.openAllMounts()) {
-            nativeMountWepkFd(mount.priority, mount.fd, mount.startOffset, mount.length)
+        if (!nativeHasMountedPacks()) {
+            for (mount in assetMount.openAllMounts()) {
+                nativeMountWepkFd(mount.priority, mount.fd, mount.startOffset, mount.length)
+            }
         }
 
         super.onCreate(savedInstanceState)
@@ -74,6 +76,8 @@ class MainActivity : GameActivity() {
         savesDir: String,
         videoBridge: VideoPlayerBridge,
     )
+
+    private external fun nativeHasMountedPacks(): Boolean
 
     private external fun nativeMountWepkFd(
         priority: Int,

@@ -270,6 +270,8 @@ struct AppLoopContext {
 void BootstrapGameFromAssets(android_app* app) {
     auto& rt = GetRuntime();
     if (rt.assets_bootstrapped) {
+        // Re-arm initialized/dirty flags if MainActivity was recreated in the same process.
+        (void)rt.engine.Initialize();
         return;
     }
 
@@ -542,6 +544,13 @@ JNIEXPORT void JNICALL Java_com_whiteeternity_game_MainActivity_nativeConfigureR
                 },
         });
     }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_whiteeternity_game_MainActivity_nativeHasMountedPacks(JNIEnv* /*env*/, jobject /*thiz*/) {
+    auto& rt = GetRuntime();
+    std::scoped_lock lock(rt.mutex);
+    return rt.mounted_pack_count > 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_whiteeternity_game_MainActivity_nativeMountWepkFd(

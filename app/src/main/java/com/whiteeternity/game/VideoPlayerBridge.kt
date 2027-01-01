@@ -2,6 +2,7 @@ package com.whiteeternity.game
 
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
+import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -64,8 +65,10 @@ class VideoPlayerBridge(
                 pausedByLifecycle = false
                 mp.start()
                 mediaPlayer = mp
+                Log.i(TAG, "VideoPlayerBridge: playing $mp4AssetName (flags=$flags)")
                 true
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "VideoPlayerBridge: failed to open $mp4AssetName", e)
                 try {
                     afd.close()
                 } catch (_: Exception) {
@@ -151,5 +154,9 @@ class VideoPlayerBridge(
         surfaceTexture?.release()
         surfaceTexture = null
         oesTextureId = 0
+    }
+
+    companion object {
+        private const val TAG = "WhiteEternity"
     }
 }
