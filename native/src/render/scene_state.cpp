@@ -55,6 +55,11 @@ ViewportFit ComputeAspectFitViewport(int32_t surface_w, int32_t surface_h, int32
 
 SceneState::SceneState(const LayeredVfs* vfs, size_t image_cache_bytes)
     : vfs_(vfs), image_cache_(image_cache_bytes), prims_(kMaxPrimitives) {
+    // Prim 0 is FVP's persistent root scene group.
+    prims_[0].kind = PrimKind::kGroup;
+    prims_[0].visible = true;
+    prims_[0].alpha = 255;
+    prims_[0].parent_id = -1;
     palette_[0] = ColorRgba{.r = 255, .g = 255, .b = 255, .a = 255};
     palette_[1] = ColorRgba{.r = 0, .g = 0, .b = 0, .a = 255};
 }
@@ -451,16 +456,16 @@ bool SceneState::PartsMotionTest(int32_t parts_slot) const {
 
 void SceneState::DetachFromParent(int32_t prim_id) {
     auto& p = prims_[static_cast<size_t>(prim_id)];
-    if (ValidPrim(p.parent_id)) {
+    if (ValidNode(p.parent_id)) {
         auto& siblings = prims_[static_cast<size_t>(p.parent_id)].children;
         std::erase(siblings, prim_id);
     }
-    p.parent_id = 0;
+    p.parent_id = -1;
 }
 
 bool SceneState::IsAncestor(int32_t candidate_ancestor, int32_t node_id) const noexcept {
     int32_t cur = node_id;
-    for (int depth = 0; depth < kMaxHierarchyDepth && ValidPrim(cur); ++depth) {
+    for (int depth = 0; depth < kMaxHierarchyDepth && ValidNode(cur); ++depth) {
         if (cur == candidate_ancestor) {
             return true;
         }
@@ -470,14 +475,29 @@ bool SceneState::IsAncestor(int32_t candidate_ancestor, int32_t node_id) const n
 }
 
 void SceneState::PrimSetNull(int32_t prim_id) {
-    if (!ValidPrim(prim_id)) {
+    if (!ValidNode(prim_id)) {
+        return;
+    }
+    if (prim_id == 0) {
+        // PrimSetNull(0) detaches all root children while keeping prim 0 as the root group.
+        for (int32_t child : prims_[0].children) {
+            if (ValidPrim(child)) {
+                prims_[static_cast<size_t>(child)].parent_id = -1;
+            }
+        }
+        prims_[0].children.clear();
+        prims_[0].kind = PrimKind::kGroup;
+        prims_[0].visible = true;
+        prims_[0].alpha = 255;
+        prims_[0].parent_id = -1;
+        dirty_ = true;
         return;
     }
     DetachFromParent(prim_id);
     auto& p = prims_[static_cast<size_t>(prim_id)];
     for (int32_t child : p.children) {
         if (ValidPrim(child)) {
-            prims_[static_cast<size_t>(child)].parent_id = 0;
+            prims_[static_cast<size_t>(child)].parent_id = -1;
         }
     }
     p = Primitive{};
@@ -634,7 +654,7 @@ void SceneState::PrimSetSnow(int32_t prim_id, int32_t snow_id, int32_t x, int32_
 }
 
 void SceneState::PrimGroupIn(int32_t prim_id, int32_t parent_id) {
-    if (!ValidPrim(prim_id) || !ValidPrim(parent_id) || prim_id == parent_id) {
+    if (!ValidPrim(prim_id) || !ValidNode(parent_id) || prim_id == parent_id) {
         return;
     }
     if (IsAncestor(prim_id, parent_id)) {
@@ -644,7 +664,6 @@ void SceneState::PrimGroupIn(int32_t prim_id, int32_t parent_id) {
     auto& parent = prims_[static_cast<size_t>(parent_id)];
     if (parent.kind == PrimKind::kNull) {
         parent.kind = PrimKind::kGroup;
-        parent.visible = true;
     }
     parent.children.push_back(prim_id);
     prims_[static_cast<size_t>(prim_id)].parent_id = parent_id;
@@ -660,13 +679,13 @@ void SceneState::PrimGroupOut(int32_t prim_id) {
 }
 
 void SceneState::PrimExitGroup(int32_t prim_id) {
-    if (!ValidPrim(prim_id)) {
+    if (!ValidNode(prim_id)) {
         return;
     }
     auto& p = prims_[static_cast<size_t>(prim_id)];
     for (int32_t child : p.children) {
         if (ValidPrim(child)) {
-            prims_[static_cast<size_t>(child)].parent_id = 0;
+            prims_[static_cast<size_t>(child)].parent_id = -1;
         }
     }
     p.children.clear();
@@ -1133,11 +1152,17 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
         return;
     }
 
-    // Apply Virtual 3D camera parallax & zoom for primitives with Z depth
-    const float z_depth = 1000.0F + static_cast<float>(p.z) - camera_.z;
-    const float z_scale = (z_depth > 50.0F) ? (1000.0F / z_depth) : 1.0F;
-    const float cam_dx = (p.z != 0 || camera_.x != 0.0F) ? (-camera_.x * z_scale) : 0.0F;
-    const float cam_dy = (p.z != 0 || camera_.y != 0.0F) ? (-camera_.y * z_scale) : 0.0F;
+    // Apply Virtual 3D camera perspective for primitives with Z > 0 (Z == 1000 is exact 1.0x plane;
+    // Z == 0 is 2D screen-space with 1.0x scale and zero camera parallax).
+    float z_scale = 1.0F;
+    float cam_dx = 0.0F;
+    float cam_dy = 0.0F;
+    if (p.z > 0) {
+        const float z_depth = static_cast<float>(p.z) - camera_.z;
+        z_scale = (z_depth > 50.0F) ? (1000.0F / z_depth) : 1.0F;
+        cam_dx = -camera_.x * z_scale;
+        cam_dy = -camera_.y * z_scale;
+    }
 
     const float world_x = parent_x + static_cast<float>(p.x) + cam_dx;
     const float world_y = parent_y + static_cast<float>(p.y) + cam_dy;
@@ -1232,11 +1257,14 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
 std::vector<RenderCommand> SceneState::BuildDrawList() const {
     std::vector<RenderCommand> out;
     out.reserve(64);
-    for (size_t i = 1; i < prims_.size(); ++i) {
-        const auto& p = prims_[i];
-        if (p.parent_id == 0 && p.kind != PrimKind::kNull && p.visible) {
-            EmitPrimRecursive(static_cast<int32_t>(i), 0.0F, 0.0F, 1.0F, 0, out);
-        }
+    const auto& root = prims_[0];
+    if (!root.visible || root.alpha <= 0) {
+        return out;
+    }
+    const float root_alpha = static_cast<float>(root.alpha) / 255.0F;
+    for (int32_t child_id : root.children) {
+        EmitPrimRecursive(child_id, static_cast<float>(root.x), static_cast<float>(root.y),
+                          root_alpha, 0, out);
     }
     return out;
 }

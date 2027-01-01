@@ -326,19 +326,32 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     SceneState scene;
     EXPECT_FALSE(scene.HasActiveAnimations());
 
-    // Palette + parent group + child tile + movie slot #292
+    // Palette + parent group attached to root 0 + child tile + movie slot #292 + detached prim
     scene.ColorSet(10, ColorRgba{64, 128, 255, 255});
     scene.PrimSetXY(10, 100, 50);
     scene.PrimSetAlpha(10, 200);
+    scene.PrimGroupIn(10, 0);
     scene.PrimSetTile(11, 10, 20, 30, 400, 200);
     scene.PrimGroupIn(11, 10);
     scene.PrimSetBlend(11, BlendMode::kAdditive);
 
+    // Prim #292 movie slot attached to root 0 with Z=3600 & RS=4000 (1.11x overscan)
     scene.PrimSetSprt(292, kMovieSpriteSlot, 0, 0);
     scene.PrimSetWH(292, 1920, 1080);
+    scene.PrimSetZ(292, 3600);
+    scene.PrimSetRS(292, 0, 4000);
+    scene.PrimGroupIn(292, 0);
+
+    // Prim #252 attached to root 0 with Z=1000 -> must render at exact 1.0x neutral plane
+    scene.PrimSetTile(252, 10, 0, 0, 100, 100);
+    scene.PrimSetZ(252, 1000);
+    scene.PrimGroupIn(252, 0);
+
+    // Prim #500 is NOT attached to root 0 (detached) -> MUST NOT appear in BuildDrawList()!
+    scene.PrimSetTile(500, 10, 0, 0, 1920, 1080);
 
     auto list = scene.BuildDrawList();
-    ASSERT_EQ(list.size(), 2U);
+    ASSERT_EQ(list.size(), 3U);
     EXPECT_EQ(list[0].prim_id, 11);
     EXPECT_FLOAT_EQ(list[0].x, 120.0F);
     EXPECT_FLOAT_EQ(list[0].y, 80.0F);
@@ -346,6 +359,21 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_EQ(list[0].blend, BlendMode::kAdditive);
     EXPECT_EQ(list[1].prim_id, 292);
     EXPECT_TRUE(list[1].is_movie_slot);
+    EXPECT_NEAR(list[1].scale_x, 4000.0F / 3600.0F, 0.001F);
+    EXPECT_EQ(list[2].prim_id, 252);
+    EXPECT_FLOAT_EQ(list[2].scale_x, 1.0F);
+    EXPECT_FLOAT_EQ(list[2].scale_y, 1.0F);
+
+    // Detaching prim 252 via PrimGroupOut removes it from root 0 draw list
+    scene.PrimGroupOut(252);
+    EXPECT_EQ(scene.BuildDrawList().size(), 2U);
+
+    // PrimSetNull(0) detaches all root children while preserving root group 0 for re-attachment
+    scene.PrimSetNull(0);
+    EXPECT_TRUE(scene.BuildDrawList().empty());
+    scene.PrimGroupIn(10, 0);
+    scene.PrimGroupIn(292, 0);
+    EXPECT_EQ(scene.BuildDrawList().size(), 2U);
 
     // Capture software thumbnail (160x90) and verify blue tile pixels appear
     auto thumb = scene.CaptureThumbnail(160, 90);

@@ -42,11 +42,11 @@ struct MotionChannel {
 
 struct Primitive {
     PrimKind kind = PrimKind::kNull;
-    bool visible = false;
+    bool visible = true;
     bool hit_enabled = false;
     bool motion_paused = false;
 
-    int32_t parent_id = 0;
+    int32_t parent_id = -1;  // -1 = detached; 0 = root group; 1..4095 = parent prim
     std::vector<int32_t> children;
 
     int32_t slot_id = -1;  // graph_slot, parts_slot, text_slot, color_id, or snow_id
@@ -360,6 +360,10 @@ class SceneState final : public IRenderBackend {
 
     [[nodiscard]] static bool ValidPrim(int32_t prim_id) noexcept {
         return prim_id > 0 && std::cmp_less(prim_id, kMaxPrimitives);
+    }
+
+    [[nodiscard]] static bool ValidNode(int32_t node_id) noexcept {
+        return node_id >= 0 && std::cmp_less(node_id, kMaxPrimitives);
     }
 
     void DetachFromParent(int32_t prim_id);
