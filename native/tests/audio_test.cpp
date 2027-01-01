@@ -238,6 +238,10 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     input.BeginFrame(4070);
     EXPECT_NE(input.InputGetDown() & we::InputBitMask(we::InputBit::kSpace), 0U);
     input.EndFrame();
+    // Frame N+1 releases kSpace so InputGetUp fires and input returns to idle.
+    input.BeginFrame(4086);
+    EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kSpace), 0U);
+    input.EndFrame();
 
     // Long press (>= 350ms) -> holds kCtrl skip until release
     input.OnTouchDown(0, 1200.0f, 540.0f, 1, 5000);
