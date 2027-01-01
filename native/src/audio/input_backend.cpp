@@ -198,14 +198,34 @@ void InputBackend::BeginFrame(int64_t now_ms) noexcept {
         held_mask_ |= InputBitMask(InputBit::kCtrl);
     }
 
-    const uint32_t effective_state = (held_mask_ | pending_pulse_mask_) & ~control_mask_;
-    frame_down_ = (effective_state & ~prev_state_mask_) | (pending_pulse_mask_ & ~control_mask_);
+    auto apply_fvp_synthetic_bits = [this](uint32_t mask) noexcept {
+        // WhiteEternity_FHD.exe 0x44169e..0x4416be:
+        //   - LMB (bit 4) | Return (bit 7) -> OR bit 2 (kConfirm, 0x04)
+        //   - RMB (bit 5) | Escape (bit 6) -> OR bit 3 (kCancel, 0x08)
+        //   - ControlMask(true) clears ONLY bit 1 (kCtrl, ~0x02)
+        if ((mask & (InputBitMask(InputBit::kMouseLeft) | InputBitMask(InputBit::kReturn))) != 0U) {
+            mask |= InputBitMask(InputBit::kConfirm);
+        }
+        if ((mask & (InputBitMask(InputBit::kMouseRight) | InputBitMask(InputBit::kEscape))) !=
+            0U) {
+            mask |= InputBitMask(InputBit::kCancel);
+        }
+        if (ctrl_masked_) {
+            mask &= ~InputBitMask(InputBit::kCtrl);
+        }
+        return mask;
+    };
+
+    const uint32_t effective_state = apply_fvp_synthetic_bits(held_mask_ | pending_pulse_mask_);
+    const uint32_t pulse_effective = apply_fvp_synthetic_bits(pending_pulse_mask_);
+
+    frame_down_ = (effective_state & ~prev_state_mask_) | pulse_effective;
     frame_up_ = prev_state_mask_ & ~effective_state;
     frame_state_ = effective_state;
     frame_repeat_ = frame_down_;
     frame_wheel_ = pending_wheel_;
 
-    prev_state_mask_ = held_mask_ & ~control_mask_;
+    prev_state_mask_ = effective_state;
     pending_pulse_mask_ = 0;
     pending_wheel_ = 0;
 }
@@ -220,12 +240,14 @@ void InputBackend::EndFrame() noexcept {
 
 bool InputBackend::HasPendingInput() const noexcept {
     std::scoped_lock lock(mutex_);
-    return pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0;
+    return pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0 ||
+           prev_state_mask_ != 0;
 }
 
 int32_t InputBackend::NextWakeupMs(int64_t now_ms) const noexcept {
     std::scoped_lock lock(mutex_);
-    if (pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0) {
+    if (pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0 ||
+        prev_state_mask_ != 0) {
         return 0;
     }
     if (primary_down_ && !moved_beyond_slop_ && !swipe_consumed_ && !two_finger_seen_ &&
@@ -290,7 +312,7 @@ int32_t InputBackend::InputGetWheel() const {
 
 void InputBackend::ControlMask(int32_t mask) {
     std::scoped_lock lock(mutex_);
-    control_mask_ = static_cast<uint32_t>(mask);
+    ctrl_masked_ = (mask != 0);
 }
 
 void InputBackend::ControlPulse() {

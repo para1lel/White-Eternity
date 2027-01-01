@@ -696,39 +696,14 @@ void SceneState::PrimGroupMove(int32_t prim_id, int32_t target_parent_id) {
     PrimGroupIn(prim_id, target_parent_id);
 }
 
-bool SceneState::PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x, int32_t curs_y) const {
-    if (!ValidPrim(prim_id) || curs_x < 0 || curs_y < 0) {
+bool SceneState::HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float parent_x,
+                                float parent_y, int32_t curs_x, int32_t curs_y,
+                                int depth) const noexcept {
+    if (depth >= kMaxHierarchyDepth || !ValidPrim(prim_id)) {
         return false;
     }
-
-    // Verify prim is attached to root 0 and every ancestor is visible; accumulate parent offset.
-    float parent_x = 0.0F;
-    float parent_y = 0.0F;
-    bool reached_root = false;
-    int32_t cur = prim_id;
-    for (int depth = 0; depth < kMaxHierarchyDepth && ValidNode(cur); ++depth) {
-        const auto& node = prims_[static_cast<size_t>(cur)];
-        if (!node.visible) {
-            return false;
-        }
-        if (cur == 0) {
-            parent_x += static_cast<float>(node.x);
-            parent_y += static_cast<float>(node.y);
-            reached_root = true;
-            break;
-        }
-        if (cur != prim_id) {
-            parent_x += static_cast<float>(node.x);
-            parent_y += static_cast<float>(node.y);
-        }
-        cur = node.parent_id;
-    }
-    if (!reached_root) {
-        return false;
-    }
-
     const auto& p = prims_[static_cast<size_t>(prim_id)];
-    if (p.kind == PrimKind::kNull || p.kind == PrimKind::kGroup || p.kind == PrimKind::kSnow) {
+    if (p.kind == PrimKind::kNull || (!ignore_self_draw && !p.visible)) {
         return false;
     }
 
@@ -742,97 +717,124 @@ bool SceneState::PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x, int32
         cam_dy = -camera_.y * z_scale;
     }
 
-    float base_x = parent_x + static_cast<float>(p.x) + cam_dx;
-    float base_y = parent_y + static_cast<float>(p.y) + cam_dy;
-    auto ox = static_cast<float>(p.ox);
-    auto oy = static_cast<float>(p.oy);
-    float w = 0.0F;
-    float h = 0.0F;
-    std::shared_ptr<const DecodedImage> img;
+    const float world_x = parent_x + static_cast<float>(p.x) + cam_dx;
+    const float world_y = parent_y + static_cast<float>(p.y) + cam_dy;
 
-    if (p.kind == PrimKind::kSprite) {
-        if (p.slot_id == kMovieSpriteSlot) {
-            w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(kVirtualWidth);
-            h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(kVirtualHeight);
-        } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
-            if (gs->image && !gs->image->Empty()) {
-                img = gs->image;
-                const auto img_ox = static_cast<float>(img->offset_x);
-                const auto img_oy = static_cast<float>(img->offset_y);
-                base_x += img_ox;
-                base_y += img_oy;
-                if (p.ox != 0 || p.oy != 0) {
-                    ox -= img_ox;
-                    oy -= img_oy;
+    if (p.kind != PrimKind::kGroup && p.kind != PrimKind::kSnow) {
+        float base_x = world_x;
+        float base_y = world_y;
+        auto ox = static_cast<float>(p.ox);
+        auto oy = static_cast<float>(p.oy);
+        float w = 0.0F;
+        float h = 0.0F;
+
+        if (p.kind == PrimKind::kSprite) {
+            if (p.slot_id == kMovieSpriteSlot) {
+                w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(kVirtualWidth);
+                h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(kVirtualHeight);
+            } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
+                if (gs->image && !gs->image->Empty()) {
+                    const auto img_ox = static_cast<float>(gs->image->offset_x);
+                    const auto img_oy = static_cast<float>(gs->image->offset_y);
+                    base_x += img_ox;
+                    base_y += img_oy;
+                    if (p.ox != 0 || p.oy != 0) {
+                        ox -= img_ox;
+                        oy -= img_oy;
+                    }
+                    w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(gs->image->width);
+                    h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(gs->image->height);
                 }
-                w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(img->width);
-                h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(img->height);
+            }
+        } else if (p.kind == PrimKind::kParts) {
+            if (const PartsSlot* ps = GetPartsSlot(p.slot_id)) {
+                if (ps->current_image && !ps->current_image->Empty()) {
+                    const auto img_ox = static_cast<float>(ps->current_image->offset_x);
+                    const auto img_oy = static_cast<float>(ps->current_image->offset_y);
+                    base_x += img_ox;
+                    base_y += img_oy;
+                    if (p.ox != 0 || p.oy != 0) {
+                        ox -= img_ox;
+                        oy -= img_oy;
+                    }
+                    w = p.w > 0 ? static_cast<float>(p.w)
+                                : static_cast<float>(ps->current_image->width);
+                    h = p.h > 0 ? static_cast<float>(p.h)
+                                : static_cast<float>(ps->current_image->height);
+                }
+            }
+        } else if (p.kind == PrimKind::kTile) {
+            w = static_cast<float>(p.w);
+            h = static_cast<float>(p.h);
+        } else if (p.kind == PrimKind::kText) {
+            if (const TextBuffer* tb = text_.GetBuffer(p.slot_id)) {
+                w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(tb->width);
+                h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(tb->height);
             }
         }
-    } else if (p.kind == PrimKind::kParts) {
-        if (const PartsSlot* ps = GetPartsSlot(p.slot_id)) {
-            if (ps->current_image && !ps->current_image->Empty()) {
-                img = ps->current_image;
-                const auto img_ox = static_cast<float>(img->offset_x);
-                const auto img_oy = static_cast<float>(img->offset_y);
-                base_x += img_ox;
-                base_y += img_oy;
-                if (p.ox != 0 || p.oy != 0) {
-                    ox -= img_ox;
-                    oy -= img_oy;
-                }
-                w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(img->width);
-                h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(img->height);
+
+        const float scale_x = (static_cast<float>(p.scale_x_1000) / 1000.0F) * z_scale;
+        const float scale_y = (static_cast<float>(p.scale_y_1000) / 1000.0F) * z_scale;
+        if (w > 0.0F && h > 0.0F && std::abs(scale_x) >= 1e-4F && std::abs(scale_y) >= 1e-4F) {
+            float dx = static_cast<float>(curs_x) - (base_x + ox);
+            float dy = static_cast<float>(curs_y) - (base_y + oy);
+            if (p.rot_deg10 != 0) {
+                const float rad = -(static_cast<float>(p.rot_deg10) / 10.0F) *
+                                  (std::numbers::pi_v<float> / 180.0F);
+                const float c = std::cos(rad);
+                const float s = std::sin(rad);
+                const float rx = dx * c - dy * s;
+                const float ry = dx * s + dy * c;
+                dx = rx;
+                dy = ry;
+            }
+            const float local_x = (dx / scale_x) + ox;
+            const float local_y = (dy / scale_y) + oy;
+            if (local_x >= 0.0F && local_x < w && local_y >= 0.0F && local_y < h) {
+                return true;
             }
         }
-    } else if (p.kind == PrimKind::kTile) {
-        w = static_cast<float>(p.w);
-        h = static_cast<float>(p.h);
-    } else if (p.kind == PrimKind::kText) {
-        if (const TextBuffer* tb = text_.GetBuffer(p.slot_id)) {
-            w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(tb->width);
-            h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(tb->height);
+    }
+
+    for (int32_t child_id : p.children) {
+        if (HitTestSubtree(child_id, false, world_x, world_y, curs_x, curs_y, depth + 1)) {
+            return true;
         }
     }
+    return false;
+}
 
-    if (w <= 0.0F || h <= 0.0F) {
+bool SceneState::PrimHit(int32_t prim_id, bool ignore_self_draw, int32_t curs_x,
+                         int32_t curs_y) const {
+    if (!ValidPrim(prim_id) || curs_x < 0 || curs_y < 0) {
         return false;
     }
 
-    const float scale_x = (static_cast<float>(p.scale_x_1000) / 1000.0F) * z_scale;
-    const float scale_y = (static_cast<float>(p.scale_y_1000) / 1000.0F) * z_scale;
-    if (std::abs(scale_x) < 1e-4F || std::abs(scale_y) < 1e-4F) {
+    // Verify prim is attached to root 0 and every ancestor up to root 0 is visible; accumulate
+    // parent offset. (If ignore_self_draw is true, prim_id's own visible flag is skipped per
+    // WhiteEternity_FHD.exe 0x43b8e7.)
+    float parent_x = 0.0F;
+    float parent_y = 0.0F;
+    bool reached_root = false;
+    int32_t cur = prims_[static_cast<size_t>(prim_id)].parent_id;
+    for (int depth = 0; depth < kMaxHierarchyDepth && ValidNode(cur); ++depth) {
+        const auto& node = prims_[static_cast<size_t>(cur)];
+        if (!node.visible) {
+            return false;
+        }
+        parent_x += static_cast<float>(node.x);
+        parent_y += static_cast<float>(node.y);
+        if (cur == 0) {
+            reached_root = true;
+            break;
+        }
+        cur = node.parent_id;
+    }
+    if (!reached_root) {
         return false;
     }
 
-    float dx = static_cast<float>(curs_x) - (base_x + ox);
-    float dy = static_cast<float>(curs_y) - (base_y + oy);
-    if (p.rot_deg10 != 0) {
-        const float rad =
-            -(static_cast<float>(p.rot_deg10) / 10.0F) * (std::numbers::pi_v<float> / 180.0F);
-        const float c = std::cos(rad);
-        const float s = std::sin(rad);
-        const float rx = dx * c - dy * s;
-        const float ry = dx * s + dy * c;
-        dx = rx;
-        dy = ry;
-    }
-
-    const float local_x = (dx / scale_x) + ox;
-    const float local_y = (dy / scale_y) + oy;
-    if (local_x < 0.0F || local_x >= w || local_y < 0.0F || local_y >= h) {
-        return false;
-    }
-
-    if (alpha_test && img && img->format == PixelFormat::kRgba8 && !img->Empty()) {
-        const int32_t ix = std::clamp(static_cast<int32_t>(std::floor(local_x)) + p.u, 0,
-                                      static_cast<int32_t>(img->width) - 1);
-        const int32_t iy = std::clamp(static_cast<int32_t>(std::floor(local_y)) + p.v, 0,
-                                      static_cast<int32_t>(img->height) - 1);
-        const size_t px_off = (static_cast<size_t>(iy) * img->width + static_cast<size_t>(ix)) * 4U;
-        return img->pixels[px_off + 3U] > 0U;
-    }
-    return true;
+    return HitTestSubtree(prim_id, ignore_self_draw, parent_x, parent_y, curs_x, curs_y, 0);
 }
 
 void SceneState::MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms,

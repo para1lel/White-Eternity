@@ -16,7 +16,9 @@ namespace we {
 // -----------------------------------------------------------------------------
 enum class InputBit : uint8_t {
     kShift = 0,
-    kCtrl = 1,  // Fast-forward skip; also negates dt in main loop
+    kCtrl = 1,     // Fast-forward skip; also negates dt in main loop
+    kConfirm = 2,  // Synthetic confirm (kMouseLeft | kReturn) per WhiteEternity_FHD.exe 0x44169e
+    kCancel = 3,   // Synthetic cancel (kMouseRight | kEscape) per WhiteEternity_FHD.exe 0x4416ad
     kMouseLeft = 4,
     kMouseRight = 5,
     kEscape = 6,
@@ -163,7 +165,7 @@ class IRenderBackend {
     virtual void PrimGroupOut(int32_t prim_id) = 0;
     virtual void PrimExitGroup(int32_t prim_id) = 0;
     virtual void PrimGroupMove(int32_t prim_id, int32_t target_parent_id) = 0;
-    [[nodiscard]] virtual bool PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x,
+    [[nodiscard]] virtual bool PrimHit(int32_t prim_id, bool ignore_self_draw, int32_t curs_x,
                                        int32_t curs_y) const = 0;
 
     // Primitive motions

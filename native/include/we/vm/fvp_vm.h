@@ -321,6 +321,7 @@ class FvpVm {
     bool running_ = false;
     bool exit_requested_ = false;
     bool in_title_menu_ = false;
+    bool control_pulse_pending_ = false;
     int32_t exit_mode_ = 0;
     VmStats stats_{};
 };

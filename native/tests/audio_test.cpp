@@ -172,20 +172,54 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     EXPECT_NEAR(vx, 960, 1);
     EXPECT_NEAR(vy, 540, 1);
 
-    // Single tap -> kMouseLeft
+    // Single tap -> kMouseLeft + synthetic kConfirm (bit 2) on Frame N,
+    // followed by InputGetUp on Frame N+1, then idle.
+    constexpr uint32_t kConfirmMask = we::InputBitMask(we::InputBit::kConfirm);
+    constexpr uint32_t kCancelMask = we::InputBitMask(we::InputBit::kCancel);
     input.OnTouchDown(0, 1200.0f, 540.0f, 1, 1000);
     input.OnTouchUp(0, 1202.0f, 541.0f, 0, 1080);
     input.BeginFrame(1080);
     EXPECT_NE(input.InputGetDown() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
+    EXPECT_NE(input.InputGetDown() & kConfirmMask, 0U);
+    EXPECT_EQ(input.InputGetUp(), 0U);
+    EXPECT_TRUE(input.HasPendingInput());
+    EXPECT_EQ(input.NextWakeupMs(1080), 0);
     input.EndFrame();
 
-    // Two-finger tap -> kMouseRight
+    input.BeginFrame(1096);
+    EXPECT_EQ(input.InputGetDown(), 0U);
+    EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
+    EXPECT_NE(input.InputGetUp() & kConfirmMask, 0U);
+    EXPECT_FALSE(input.HasPendingInput());
+    EXPECT_EQ(input.NextWakeupMs(1096), -1);
+    input.EndFrame();
+
+    // Two-finger tap -> kMouseRight + synthetic kCancel (bit 3) + Frame N+1 InputGetUp
     input.OnTouchDown(0, 1000.0f, 500.0f, 1, 2000);
     input.OnTouchDown(1, 1300.0f, 500.0f, 2, 2020);
     input.OnTouchUp(1, 1300.0f, 500.0f, 1, 2080);
     input.OnTouchUp(0, 1000.0f, 500.0f, 0, 2090);
     input.BeginFrame(2090);
     EXPECT_NE(input.InputGetDown() & we::InputBitMask(we::InputBit::kMouseRight), 0U);
+    EXPECT_NE(input.InputGetDown() & kCancelMask, 0U);
+    input.EndFrame();
+    input.BeginFrame(2106);
+    EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kMouseRight), 0U);
+    EXPECT_NE(input.InputGetUp() & kCancelMask, 0U);
+    input.EndFrame();
+
+    // ControlMask(1) suppresses ONLY kCtrl (bit 1), preserving LMB/kConfirm and Back/kCancel
+    input.ControlMask(1);
+    input.SetHold(we::InputBit::kCtrl, true);
+    input.InjectPulse(we::InputBit::kMouseLeft);
+    input.BeginFrame(2500);
+    EXPECT_EQ(input.InputGetState() & we::InputBitMask(we::InputBit::kCtrl), 0U);
+    EXPECT_NE(input.InputGetDown() & we::InputBitMask(we::InputBit::kMouseLeft), 0U);
+    EXPECT_NE(input.InputGetDown() & kConfirmMask, 0U);
+    input.EndFrame();
+    input.SetHold(we::InputBit::kCtrl, false);
+    input.ControlMask(0);
+    input.BeginFrame(2516);
     input.EndFrame();
 
     // Swipe up -> Wheel > 0 & kUp

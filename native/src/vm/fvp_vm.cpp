@@ -48,23 +48,10 @@ RawFvpValue FvpVm::MakeFloat(float v) noexcept {
 }
 
 bool FvpVm::IsTruthy(RawFvpValue v) noexcept {
-    switch (static_cast<ValueTag>(v.tag)) {
-        case ValueTag::kNull:
-            return false;
-        case ValueTag::kBool:
-        case ValueTag::kInt:
-            return v.payload != 0;
-        case ValueTag::kFloat: {
-            float f = 0.0f;
-            std::memcpy(&f, &v.payload, sizeof(float));
-            return f != 0.0f;
-        }
-        case ValueTag::kConstStr:
-        case ValueTag::kDynStr:
-        case ValueTag::kArray:
-            return true;
-    }
-    return false;
+    // Verified against WhiteEternity_FHD.exe: JZ (0x445a56), AND (0x444eb5), OR (0x444ef5)
+    // only check `cmp byte ptr [val], 0` (tag != kNull). Int(0) (PUSHI8 0) & Float(0.0f) are
+    // TRUTHY (e.g. Title Menu `while(true)` at 0x08ba14 is `PUSHI8 0; JZ`).
+    return static_cast<ValueTag>(v.tag) != ValueTag::kNull;
 }
 
 int32_t FvpVm::AsInt(RawFvpValue v) noexcept {
@@ -120,6 +107,7 @@ StatusCode FvpVm::Reset() {
     stats_ = VmStats{};
     exit_requested_ = false;
     in_title_menu_ = false;
+    control_pulse_pending_ = false;
     exit_mode_ = 0;
 
     global_save_ = GlobalSaveData();
@@ -426,14 +414,15 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
         }
     }
 
-    // 3. Advance render animations. Ctrl (InputBit::kCtrl) negates dt_ms to fast-complete
-    // animations
-    //    (verified at WhiteEternity_FHD.exe 0x43f6d6).
+    // 3. Advance render animations. Ctrl (InputBit::kCtrl) or one-shot ControlPulse negates dt_ms
+    //    to fast-complete animations (verified at WhiteEternity_FHD.exe 0x43f6d6 & 0x43f6df).
     int32_t anim_dt = dt_ms;
-    if (backends_.input != nullptr &&
-        (backends_.input->InputGetState() & InputBitMask(InputBit::kCtrl)) != 0u) {
+    const bool ctrl_held = backends_.input != nullptr &&
+                           (backends_.input->InputGetState() & InputBitMask(InputBit::kCtrl)) != 0u;
+    if (ctrl_held || control_pulse_pending_) {
         anim_dt = -dt_ms;
     }
+    control_pulse_pending_ = false;
     if (backends_.render != nullptr) {
         backends_.render->TickAnimations(anim_dt);
     }

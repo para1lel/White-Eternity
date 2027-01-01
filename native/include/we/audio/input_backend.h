@@ -87,7 +87,7 @@ class InputBackend final : public IInputBackend {
     uint32_t frame_state_ = 0;
     uint32_t frame_repeat_ = 0;
     int32_t frame_wheel_ = 0;
-    uint32_t control_mask_ = 0;
+    bool ctrl_masked_ = false;
 
     // Active touch gesture tracker
     bool primary_down_ = false;

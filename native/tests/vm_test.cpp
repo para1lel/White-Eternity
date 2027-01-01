@@ -35,7 +35,10 @@ class MockRenderBackend final : public IRenderBackend {
     void PartsMotionStop(int32_t) override {}
     bool PartsMotionTest(int32_t) const override { return false; }
     void PrimSetNull(int32_t) override {}
-    void PrimSetDraw(int32_t, bool) override {}
+    void PrimSetDraw(int32_t prim_id, bool visible) override {
+        last_prim_draw_id = prim_id;
+        last_prim_draw_visible = visible;
+    }
     void PrimSetAlpha(int32_t, int32_t) override {}
     void PrimSetBlend(int32_t, BlendMode) override {}
     void PrimSetXY(int32_t, int32_t, int32_t) override {}
@@ -153,6 +156,8 @@ class MockRenderBackend final : public IRenderBackend {
     int32_t last_motion_alpha_from = 0;
     int32_t last_motion_alpha_to = 0;
     int32_t last_motion_alpha_dur = 0;
+    int32_t last_prim_draw_id = -1;
+    bool last_prim_draw_visible = true;
 };
 
 class MockAudioBackend final : public IAudioBackend {
@@ -210,8 +215,8 @@ class MockInputBackend final : public IInputBackend {
     uint32_t InputGetState() const override { return state; }
     uint32_t InputGetRepeat() const override { return repeat; }
     int32_t InputGetWheel() const override { return wheel; }
-    void ControlMask(int32_t) override {}
-    void ControlPulse() override {}
+    void ControlMask(int32_t m) override { last_control_mask = m; }
+    void ControlPulse() override { ++control_pulse_calls; }
 
     bool curs_in = true;
     int32_t curs_x = 960;
@@ -221,6 +226,8 @@ class MockInputBackend final : public IInputBackend {
     uint32_t state = 0;
     uint32_t repeat = 0;
     int32_t wheel = 0;
+    int32_t last_control_mask = -1;
+    int32_t control_pulse_calls = 0;
 };
 
 // Helper to build a synthetic HCB binary for unit testing opcodes.
@@ -508,6 +515,111 @@ TEST(FvpVmTest, PrimHitReturnsBoolAndMotionNullPassesKeepCurrent) {
     EXPECT_FALSE(FvpVm::IsTruthy(vm.GetGlobal(0)));
     EXPECT_EQ(render.last_prim_hit_x, -1);
     EXPECT_EQ(render.last_prim_hit_y, -1);
+}
+
+TEST(FvpVmTest, IntZeroIsTruthyInJzAndControlPulseNegatesSingleFrameDt) {
+    // Verify FvpVm::IsTruthy matches WhiteEternity_FHD.exe (tag != kNull):
+    //   Int(0) and Float(0.0f) are TRUTHY; Null is FALSY.
+    EXPECT_FALSE(FvpVm::IsTruthy(FvpVm::MakeNull()));
+    EXPECT_TRUE(FvpVm::IsTruthy(FvpVm::MakeBool(true)));
+    EXPECT_TRUE(FvpVm::IsTruthy(FvpVm::MakeInt(0)));
+    EXPECT_TRUE(FvpVm::IsTruthy(FvpVm::MakeFloat(0.0f)));
+
+    // Bytecode:
+    //   0x04: initstack 0, 0
+    //   0x07: pushi8 0; jz skip_label (MUST NOT JUMP — Title Menu while(true) is `0c 00; 07 ...`)
+    //   0x0e: pushi8 42; popg 0
+    //   0x13: pushi8 7; pushi8 0; PrimSetDraw(7, 0)  (must set visible=false despite Int(0) truthy)
+    //   0x1a: pushi8 0; ControlMask(Int(0))          (exe 0x437444 checks tag != kNull -> 1)
+    //   0x1f: ControlPulse()                         (negates anim_dt for this frame only)
+    //   0x22: ThreadNext()
+    //   0x25: push0; ControlMask(Null)               (tag == kNull -> 0)
+    //   0x29: ret
+    //   skip_label (0x2a): pushi8 99; popg 0; ret
+    std::vector<uint8_t> code;
+    code.push_back(0x01);
+    code.push_back(0);
+    code.push_back(0);
+    // pushi8 0; jz 0x2a
+    code.push_back(0x0c);
+    code.push_back(0);
+    code.push_back(0x07);
+    const size_t jz_patch = code.size();
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0);
+    // G[0] = 42
+    code.push_back(0x0c);
+    code.push_back(42);
+    code.push_back(0x15);
+    code.push_back(0);
+    code.push_back(0);
+    // PrimSetDraw(7, 0) [syscall 0]
+    code.push_back(0x0c);
+    code.push_back(7);
+    code.push_back(0x0c);
+    code.push_back(0);
+    code.push_back(0x03);
+    code.push_back(0);
+    code.push_back(0);
+    // ControlMask(Int(0)) [syscall 1]
+    code.push_back(0x0c);
+    code.push_back(0);
+    code.push_back(0x03);
+    code.push_back(1);
+    code.push_back(0);
+    // ControlPulse() [syscall 2]
+    code.push_back(0x03);
+    code.push_back(2);
+    code.push_back(0);
+    // ThreadNext() [syscall 3]
+    code.push_back(0x03);
+    code.push_back(3);
+    code.push_back(0);
+    // ControlMask(Null) [syscall 1]
+    code.push_back(0x08);
+    code.push_back(0x03);
+    code.push_back(1);
+    code.push_back(0);
+    code.push_back(0x04);  // ret
+
+    const auto skip_pc = static_cast<uint32_t>(4u + code.size());
+    code[jz_patch] = static_cast<uint8_t>(skip_pc & 0xFFu);
+    code[jz_patch + 1] = static_cast<uint8_t>((skip_pc >> 8u) & 0xFFu);
+    code[jz_patch + 2] = static_cast<uint8_t>((skip_pc >> 16u) & 0xFFu);
+    code[jz_patch + 3] = static_cast<uint8_t>((skip_pc >> 24u) & 0xFFu);
+    code.push_back(0x0c);
+    code.push_back(99);
+    code.push_back(0x15);
+    code.push_back(0);
+    code.push_back(0);
+    code.push_back(0x04);
+
+    const auto bin = BuildSyntheticHcb(
+        code, 4, {{2, "PrimSetDraw"}, {1, "ControlMask"}, {0, "ControlPulse"}, {0, "ThreadNext"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockRenderBackend render;
+    MockInputBackend input;
+    FvpVm vm(&prog, VmBackends{.render = &render, .input = &input});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    // Frame 1: PUSHI8 0 must NOT jump; PrimSetDraw(7, 0) sets visible=false;
+    // ControlMask(Int(0)) passes 1; ControlPulse negates anim_dt (-16).
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(vm.GetGlobalInt(0), 42);
+    EXPECT_EQ(render.last_prim_draw_id, 7);
+    EXPECT_FALSE(render.last_prim_draw_visible);
+    EXPECT_EQ(input.last_control_mask, 1);
+    EXPECT_EQ(input.control_pulse_calls, 1);
+    EXPECT_EQ(render.last_anim_dt, -16);
+
+    // Frame 2: ControlPulse was one-shot -> anim_dt is positive (+16); ControlMask(Null) passes 0.
+    (void)vm.StepFrame(16);
+    EXPECT_EQ(input.last_control_mask, 0);
+    EXPECT_EQ(render.last_anim_dt, 16);
 }
 
 }  // namespace

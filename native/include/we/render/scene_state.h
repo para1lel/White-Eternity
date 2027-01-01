@@ -253,7 +253,7 @@ class SceneState final : public IRenderBackend {
     void PrimGroupOut(int32_t prim_id) override;
     void PrimExitGroup(int32_t prim_id) override;
     void PrimGroupMove(int32_t prim_id, int32_t target_parent_id) override;
-    [[nodiscard]] bool PrimHit(int32_t prim_id, bool alpha_test, int32_t curs_x,
+    [[nodiscard]] bool PrimHit(int32_t prim_id, bool ignore_self_draw, int32_t curs_x,
                                int32_t curs_y) const override;
 
     void MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms, int32_t ease,
@@ -371,6 +371,9 @@ class SceneState final : public IRenderBackend {
     [[nodiscard]] bool IsAncestor(int32_t candidate_ancestor, int32_t node_id) const noexcept;
     void EmitPrimRecursive(int32_t prim_id, float parent_x, float parent_y, float parent_alpha,
                            int depth, std::vector<RenderCommand>& out) const;
+    [[nodiscard]] bool HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float parent_x,
+                                      float parent_y, int32_t curs_x, int32_t curs_y,
+                                      int depth) const noexcept;
     [[nodiscard]] static float ApplyEase(float t, int32_t ease) noexcept;
     static bool StepChannel(MotionChannel& ch, int32_t dt_ms, float& out_a, float& out_b);
     void InitSnowParticles(SnowLayerState& layer);

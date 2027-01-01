@@ -449,11 +449,26 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_FALSE(scene.HasActiveAnimations());
     EXPECT_FALSE(scene.NeedsRedraw());
 
-    // PrimHit test: tile #11 is at (100+200, 50+100) = (300, 150) with size (400, 200)
+    // PrimHit test: tile #11 is at (100+200, 50+100) = (300, 150) with size (400, 200) inside
+    // group #10
     EXPECT_TRUE(scene.PrimHit(11, false, 350, 200));
     EXPECT_FALSE(scene.PrimHit(11, false, 10, 10));
     EXPECT_FALSE(scene.PrimHit(500, false, 500, 500));  // Detached prim never hits
     EXPECT_FALSE(scene.PrimHit(11, false, -1, -1));     // Cursor outside screen
+
+    // PrimKind::kGroup (#10) recursively hit-tests children (#11)
+    EXPECT_TRUE(scene.PrimHit(10, false, 350, 200));
+    EXPECT_FALSE(scene.PrimHit(10, false, 10, 10));
+
+    // ignore_self_draw=true hits hidden prim #11 when ancestor group #10 is visible
+    scene.PrimSetDraw(11, false);
+    EXPECT_FALSE(scene.PrimHit(11, false, 350, 200));
+    EXPECT_TRUE(scene.PrimHit(11, true, 350, 200));
+    // Hidden ancestor group #10 still blocks hit even when ignore_self_draw=true
+    scene.PrimSetDraw(10, false);
+    EXPECT_FALSE(scene.PrimHit(11, true, 350, 200));
+    scene.PrimSetDraw(10, true);
+    scene.PrimSetDraw(11, true);
 
     // Motion* kMotionKeepCurrent preserves current prim value & MotionMoveS2 uses (from_sx, to_sx,
     // from_sy, to_sy)

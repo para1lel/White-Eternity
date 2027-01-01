@@ -205,6 +205,9 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
     auto motion_val = [](RawFvpValue v) noexcept -> int32_t {
         return v.tag == static_cast<uint8_t>(ValueTag::kNull) ? kMotionKeepCurrent : AsInt(v);
     };
+    // Integer/flag boolean helper for syscalls where HCB passes pushi8 0/1 or push0/push1
+    // (e.g. PrimSetDraw has 107 pushi8 0 call sites, TextPause/TextSkip pass pushi8 0).
+    auto as_flag = [](RawFvpValue v) noexcept -> bool { return AsInt(v) != 0; };
 
     switch (op) {
         // ---- Audio (BGM / BGM2 / Voice / Voice_SV) ----
@@ -215,12 +218,12 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kAudioPlay:
             if (aud != nullptr) {
-                aud->AudioPlay(AsInt(a[0]), IsTruthy(a[1]));
+                aud->AudioPlay(AsInt(a[0]), as_flag(a[1]));
             }
             return;
         case SyscallOp::kAudioSilentOn:
             if (aud != nullptr) {
-                aud->AudioSilentOn(IsTruthy(a[0]));
+                aud->AudioSilentOn(as_flag(a[0]));
             }
             return;
         case SyscallOp::kAudioState:
@@ -255,12 +258,12 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kSoundPlay:
             if (aud != nullptr) {
-                aud->SoundPlay(AsInt(a[0]), IsTruthy(a[1]), AsInt(a[2]));
+                aud->SoundPlay(AsInt(a[0]), as_flag(a[1]), AsInt(a[2]));
             }
             return;
         case SyscallOp::kSoundSilentOn:
             if (aud != nullptr) {
-                aud->SoundSilentOn(IsTruthy(a[0]));
+                aud->SoundSilentOn(as_flag(a[0]));
             }
             return;
         case SyscallOp::kSoundStop:
@@ -320,7 +323,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         case SyscallOp::kPartsMotionPause:
             if (ren != nullptr) {
-                ren->PartsMotionPause(AsInt(a[0]), IsTruthy(a[1]));
+                ren->PartsMotionPause(AsInt(a[0]), as_flag(a[1]));
             }
             return;
         case SyscallOp::kPartsMotionStop:
@@ -359,7 +362,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             const bool curs_in = inp != nullptr && inp->InputGetCursIn();
             const int32_t cx = curs_in ? inp->InputGetCursX() : -1;
             const int32_t cy = curs_in ? inp->InputGetCursY() : -1;
-            t.temp = MakeBool(ren != nullptr && ren->PrimHit(AsInt(a[0]), IsTruthy(a[1]), cx, cy));
+            t.temp = MakeBool(ren != nullptr && ren->PrimHit(AsInt(a[0]), as_flag(a[1]), cx, cy));
             return;
         }
         case SyscallOp::kPrimSetAlpha:
@@ -372,7 +375,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             }
             return;
         case SyscallOp::kPrimSetDraw:
-            if (ren != nullptr) ren->PrimSetDraw(AsInt(a[0]), IsTruthy(a[1]));
+            if (ren != nullptr) ren->PrimSetDraw(AsInt(a[0]), as_flag(a[1]));
             return;
         case SyscallOp::kPrimSetNull:
             if (ren != nullptr) ren->PrimSetNull(AsInt(a[0]));
@@ -493,7 +496,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             t.temp = MakeBool(ren != nullptr && ren->MotionMoveZTest(AsInt(a[0])));
             return;
         case SyscallOp::kMotionPause:
-            if (ren != nullptr) ren->MotionPause(AsInt(a[0]), IsTruthy(a[1]));
+            if (ren != nullptr) ren->MotionPause(AsInt(a[0]), as_flag(a[1]));
             return;
 
         case SyscallOp::kDissolve:
@@ -557,7 +560,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             }
             return;
         case SyscallOp::kV3DMotionPause:
-            if (ren != nullptr) ren->V3DMotionPause(IsTruthy(a[0]));
+            if (ren != nullptr) ren->V3DMotionPause(as_flag(a[0]));
             return;
         case SyscallOp::kV3DMotionStop:
             if (ren != nullptr) ren->V3DMotionStop();
@@ -631,7 +634,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             if (ren != nullptr) ren->TextOutSize(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
             return;
         case SyscallOp::kTextPause:
-            if (ren != nullptr) ren->TextPause(AsInt(a[0]), IsTruthy(a[1]));
+            if (ren != nullptr) ren->TextPause(AsInt(a[0]), as_flag(a[1]));
             return;
         case SyscallOp::kTextPos:
             if (ren != nullptr) ren->TextPos(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
@@ -661,7 +664,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             if (ren != nullptr) ren->TextSize(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
             return;
         case SyscallOp::kTextSkip:
-            if (ren != nullptr) ren->TextSkip(AsInt(a[0]), IsTruthy(a[1]));
+            if (ren != nullptr) ren->TextSkip(AsInt(a[0]), as_flag(a[1]));
             return;
         case SyscallOp::kTextSpace:
             if (ren != nullptr) ren->TextSpace(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
@@ -678,9 +681,10 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
 
         // ---- Input & Control ----
         case SyscallOp::kControlMask:
-            if (inp != nullptr) inp->ControlMask(AsInt(a[0]));
+            if (inp != nullptr) inp->ControlMask(IsTruthy(a[0]) ? 1 : 0);
             return;
         case SyscallOp::kControlPulse:
+            control_pulse_pending_ = true;
             if (inp != nullptr) inp->ControlPulse();
             return;
         case SyscallOp::kInputFlash:
@@ -722,7 +726,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             if (ren != nullptr) ren->CursorMove(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
             return;
         case SyscallOp::kCursorShow:
-            if (ren != nullptr) ren->CursorShow(IsTruthy(a[0]));
+            if (ren != nullptr) ren->CursorShow(as_flag(a[0]));
             return;
         case SyscallOp::kWindowMode:
             t.temp = MakeInt(ren != nullptr ? ren->WindowMode(AsInt(a[0])) : 1);
@@ -736,7 +740,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kExitDialog:
             return;
         case SyscallOp::kTitleMenu:
-            in_title_menu_ = IsTruthy(a[0]);
+            in_title_menu_ = as_flag(a[0]);
             return;
         case SyscallOp::kSysProjFolder:
             proj_folder_ = ResolveRawString(a[0]);
@@ -903,7 +907,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             return;
         }
         case SyscallOp::kTimerSuspend:
-            timers_suspended_ = IsTruthy(a[0]);
+            timers_suspended_ = as_flag(a[0]);
             return;
 
         // ---- Unused LipSync (safe stubs) ----
