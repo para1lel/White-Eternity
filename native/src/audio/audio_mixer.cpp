@@ -1,8 +1,13 @@
 #include "we/audio/audio_mixer.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace we {
 
@@ -56,6 +61,15 @@ void AudioMixer::LoadSlotLocked(ChannelSlot& ch, std::string_view raw_cp932_path
 
     const auto asset = vfs_->Open(raw_cp932_path);
     if (!asset.has_value() || asset->entry.codec != WepkCodec::kOggOpus) {
+        if (ch.category == AudioCategory::kVoice) {
+            ++voice_load_miss_count_;
+        }
+#ifdef __ANDROID__
+        __android_log_print(ANDROID_LOG_WARN, "WhiteEternityAudio",
+                            "Audio VFS miss or non-Opus asset: %.*s (found=%d)",
+                            static_cast<int>(raw_cp932_path.size()), raw_cp932_path.data(),
+                            asset.has_value() ? 1 : 0);
+#endif
         return;
     }
     if (ch.stream.Open(asset->payload) == StatusCode::kOk) {
@@ -63,6 +77,28 @@ void AudioMixer::LoadSlotLocked(ChannelSlot& ch, std::string_view raw_cp932_path
         ch.current_fade = 1.0f;
         ch.target_fade = 1.0f;
         ch.fade_step_per_frame = 0.0f;
+        if (ch.category == AudioCategory::kVoice) {
+            ++voice_load_ok_count_;
+#ifdef __ANDROID__
+            if (voice_load_ok_count_ <= 8) {
+                __android_log_print(ANDROID_LOG_INFO, "WhiteEternityAudio",
+                                    "Voice loaded OK (#%llu): %.*s (bytes=%zu, frames=%lld)",
+                                    static_cast<unsigned long long>(voice_load_ok_count_),
+                                    static_cast<int>(raw_cp932_path.size()), raw_cp932_path.data(),
+                                    asset->payload.size(),
+                                    static_cast<long long>(ch.stream.TotalPcmFrames()));
+            }
+#endif
+        }
+    } else {
+        if (ch.category == AudioCategory::kVoice) {
+            ++voice_load_miss_count_;
+        }
+#ifdef __ANDROID__
+        __android_log_print(
+            ANDROID_LOG_WARN, "WhiteEternityAudio", "Opus decode open failed: %.*s (bytes=%zu)",
+            static_cast<int>(raw_cp932_path.size()), raw_cp932_path.data(), asset->payload.size());
+#endif
     }
 }
 
@@ -162,9 +198,9 @@ void AudioMixer::AudioVol(int32_t slot, int32_t vol_0_100, int32_t fade_ms) {
     }
 }
 
-void AudioMixer::AudioSilentOn(bool silent) {
-    std::scoped_lock lock(mutex_);
-    audio_silent_ = silent;
+void AudioMixer::AudioSilentOn(bool /*silent*/) {
+    // Verified against WhiteEternity_FHD.exe 0x439d30: AudioSilentOn(slot) marks only that slot as
+    // non-resumable across save/load and NEVER mutes active BGM/voice playback.
 }
 
 void AudioMixer::SoundLoad(int32_t slot, std::string_view raw_cp932_path) {
@@ -248,9 +284,9 @@ void AudioMixer::SoundMasterVol(int32_t vol_0_100) {
     master_vol_ = ClampVol01(vol_0_100);
 }
 
-void AudioMixer::SoundSilentOn(bool silent) {
-    std::scoped_lock lock(mutex_);
-    sound_silent_ = silent;
+void AudioMixer::SoundSilentOn(bool /*silent*/) {
+    // Verified against WhiteEternity_FHD.exe 0x43c650: SoundSilentOn(slot) marks only that slot as
+    // non-resumable across save/load and NEVER mutes active sound playback.
 }
 
 void AudioMixer::MixSlotLocked(ChannelSlot& ch, float* out_stereo, int32_t num_frames,
@@ -327,10 +363,10 @@ void AudioMixer::MixFrames(float* out_stereo, int32_t num_frames, bool non_block
     }
 
     for (auto& ch : audio_slots_) {
-        MixSlotLocked(ch, out_stereo, num_frames, audio_silent_);
+        MixSlotLocked(ch, out_stereo, num_frames, false);
     }
     for (auto& ch : sound_slots_) {
-        MixSlotLocked(ch, out_stereo, num_frames, sound_silent_);
+        MixSlotLocked(ch, out_stereo, num_frames, false);
     }
 
     for (size_t i = 0; i < total_samples; ++i) {
@@ -353,12 +389,37 @@ bool AudioMixer::HasActivePlayback() const noexcept {
     return false;
 }
 
+bool AudioMixer::IsCategoryPlaying(AudioCategory category) const noexcept {
+    std::scoped_lock lock(mutex_);
+    for (const auto& ch : audio_slots_) {
+        if (ch.playing && ch.category == category) {
+            return true;
+        }
+    }
+    for (const auto& ch : sound_slots_) {
+        if (ch.playing && ch.category == category) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int32_t AudioMixer::SoundState(int32_t slot) const noexcept {
     std::scoped_lock lock(mutex_);
     if (slot < 0 || slot >= kMaxSoundSlots) {
         return 0;
     }
     return sound_slots_[static_cast<size_t>(slot)].playing ? 1 : 0;
+}
+
+uint64_t AudioMixer::VoiceLoadSuccessCount() const noexcept {
+    std::scoped_lock lock(mutex_);
+    return voice_load_ok_count_;
+}
+
+uint64_t AudioMixer::VoiceLoadMissCount() const noexcept {
+    std::scoped_lock lock(mutex_);
+    return voice_load_miss_count_;
 }
 
 }  // namespace we

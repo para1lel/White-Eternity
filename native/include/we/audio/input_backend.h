@@ -35,7 +35,7 @@ class InputBackend final : public IInputBackend {
     void InjectPulse(InputBit bit) noexcept;
     void SetHold(InputBit bit, bool held) noexcept;
 
-    // Advances gesture timers (e.g. >= 350ms long-press -> kCtrl fast-forward skip)
+    // Advances gesture timers (e.g. >= 250ms long-press -> kCtrl fast-forward skip)
     // and latches per-frame Down/Up/Repeat/Wheel masks for the VM tick.
     void BeginFrame(int64_t now_ms) noexcept;
     void EndFrame() noexcept;
@@ -58,7 +58,7 @@ class InputBackend final : public IInputBackend {
     void ControlPulse() override;
 
    private:
-    static constexpr int64_t kLongPressMs = 350;
+    static constexpr int64_t kLongPressMs = 250;
     static constexpr float kSwipeThresholdPx = 60.0f;
     static constexpr float kTapSlopPx = 28.0f;
 

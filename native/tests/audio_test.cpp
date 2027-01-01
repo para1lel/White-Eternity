@@ -137,16 +137,38 @@ TEST(AudioMixerTest, DecodeRealOpusPacksAndVerifyLoopFadeMuteMix) {
             EXPECT_LE(s, 1.0f);
         }
 
-        // Category mute on BGM + SE silent -> output drops to near-zero
-        mixer.SoundTypeVol(we::AudioCategory::kBgm, 0);
+        // Regression #134: AudioSilentOn / SoundSilentOn must NEVER globally mute voice or BGM.
+        mixer.AudioType(3, we::AudioCategory::kVoice);
+        mixer.AudioLoad(3, "voice/051513160");
+        mixer.AudioVol(3, 100, 0);
+        mixer.AudioPlay(3, false);
+        mixer.AudioSilentOn(true);
         mixer.SoundSilentOn(true);
+        EXPECT_EQ(mixer.AudioState(3), 1);
+        EXPECT_TRUE(mixer.IsCategoryPlaying(we::AudioCategory::kVoice));
+        EXPECT_GE(mixer.VoiceLoadSuccessCount(), 1U);
+        EXPECT_EQ(mixer.VoiceLoadMissCount(), 0U);
+
+        // Mute BGM + SE_SYS via category volume; mono voice on slot 3 must still produce audible
+        // PCM (mix 0.5s to clear any brief leading breath/silence in the studio recording).
+        mixer.SoundTypeVol(we::AudioCategory::kBgm, 0);
+        mixer.SoundTypeVol(we::AudioCategory::kSeSys, 0);
+        mixer.MixFrames(mix_buf.data(), 4800);  // flush ~2ms smoother
+        std::vector<float> voice_buf(24000 * 2, 0.0f);
+        mixer.MixFrames(voice_buf.data(), 24000);
+        EXPECT_GT(ComputeRms(voice_buf), 0.01);
+
+        // Mute Voice category as well -> output drops to near-zero
+        mixer.SoundTypeVol(we::AudioCategory::kVoice, 0);
         mixer.MixFrames(mix_buf.data(), 4800);  // flush ~2ms smoother
         mixer.MixFrames(mix_buf.data(), 2400);
         EXPECT_LT(ComputeRms(mix_buf), 1e-4);
 
         // Restore volumes and verify smooth fade-out stops BGM cleanly
+        mixer.AudioStop(3, 0);
+        mixer.SoundTypeVol(we::AudioCategory::kVoice, 100);
         mixer.SoundTypeVol(we::AudioCategory::kBgm, 100);
-        mixer.SoundSilentOn(false);
+        mixer.SoundTypeVol(we::AudioCategory::kSeSys, 100);
         mixer.SoundStop(0, 0);
         EXPECT_EQ(mixer.SoundState(0), 0);
 
@@ -243,10 +265,10 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     EXPECT_NE(input.InputGetUp() & we::InputBitMask(we::InputBit::kSpace), 0U);
     input.EndFrame();
 
-    // Long press (>= 350ms) -> holds kCtrl skip until release
+    // Long press (>= 250ms) -> holds kCtrl skip until release
     input.OnTouchDown(0, 1200.0f, 540.0f, 1, 5000);
     EXPECT_GT(input.NextWakeupMs(5100), 0);
-    input.BeginFrame(5400);
+    input.BeginFrame(5260);
     EXPECT_NE(input.InputGetState() & we::InputBitMask(we::InputBit::kCtrl), 0U);
     input.EndFrame();
     input.OnTouchUp(0, 1200.0f, 540.0f, 0, 5600);

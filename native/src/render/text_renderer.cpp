@@ -387,11 +387,17 @@ void TextRenderer::TextClear(int32_t slot) {
     buf.total_reveal_steps = 0;
     buf.revealed_progress = 0.0F;
     buf.last_rasterized_steps = 0;
+    buf.instant_skip = false;
+    buf.layout_dirty = false;
     buf.cursor_x = buf.margin_left;
     buf.cursor_y = buf.margin_top;
-    std::ranges::fill(buf.rgba_surface, uint8_t{0});
-    buf.surface_dirty = false;
-    ++buf.surface_revision;
+    if (defer_layout_) {
+        buf.surface_dirty = true;
+    } else {
+        std::ranges::fill(buf.rgba_surface, uint8_t{0});
+        buf.surface_dirty = false;
+        ++buf.surface_revision;
+    }
 }
 
 void TextRenderer::TextColor(int32_t slot, int32_t fg_id, int32_t outline_id, int32_t shadow_id) {
@@ -499,10 +505,15 @@ void TextRenderer::TextSkip(int32_t slot, bool instant) {
         return;
     }
     auto& buf = buffers_[static_cast<size_t>(slot)];
-    buf.instant_skip = instant;
     if (instant) {
+        if (buf.layout_dirty) {
+            RebuildLayout(buf);
+            buf.layout_dirty = false;
+        }
         buf.revealed_progress = static_cast<float>(buf.total_reveal_steps);
         buf.surface_dirty = true;
+    } else {
+        buf.instant_skip = false;
     }
 }
 
@@ -539,10 +550,25 @@ void TextRenderer::TextPrint(int32_t slot, std::string_view decoded_utf8) {
         return;
     }
     auto& buf = buffers_[static_cast<size_t>(slot)];
+    const uint32_t prev_steps = buf.total_reveal_steps;
     buf.raw_utf8.append(decoded_utf8);
+    if (defer_layout_) {
+        buf.layout_dirty = true;
+        buf.surface_dirty = true;
+        return;
+    }
     RebuildLayout(buf);
+    buf.layout_dirty = false;
     if (buf.speed == 0 || buf.instant_skip) {
         buf.revealed_progress = static_cast<float>(buf.total_reveal_steps);
+    } else if (buf.total_reveal_steps > prev_steps) {
+        // Reveal at least the first new glyph immediately on the frame TextPrint is called
+        // so clicking to advance never flashes an empty text box!
+        const float min_initial = std::min(static_cast<float>(buf.total_reveal_steps),
+                                           static_cast<float>(prev_steps + 1U));
+        if (buf.revealed_progress < min_initial) {
+            buf.revealed_progress = min_initial;
+        }
     }
     buf.surface_dirty = true;
 }
@@ -551,6 +577,7 @@ void TextRenderer::TextRepaint() {
     for (auto& buf : buffers_) {
         if (!buf.raw_utf8.empty()) {
             RebuildLayout(buf);
+            buf.layout_dirty = false;
             buf.surface_dirty = true;
         }
     }
@@ -560,15 +587,25 @@ bool TextRenderer::TextTest(int32_t slot) const noexcept {
     if (!ValidSlot(slot)) {
         return false;
     }
+    if (defer_layout_) {
+        return false;
+    }
     const auto& buf = buffers_[static_cast<size_t>(slot)];
     return static_cast<uint32_t>(buf.revealed_progress) < buf.total_reveal_steps;
 }
 
 bool TextRenderer::Tick(int32_t dt_ms) {
+    if (defer_layout_) {
+        return false;
+    }
     bool changed = false;
     for (auto& buf : buffers_) {
         if (buf.paused) {
             continue;
+        }
+        if (buf.layout_dirty) {
+            RebuildLayout(buf);
+            buf.layout_dirty = false;
         }
         const auto cur_steps = static_cast<uint32_t>(buf.revealed_progress);
         if (cur_steps >= buf.total_reveal_steps) {
@@ -577,10 +614,10 @@ bool TextRenderer::Tick(int32_t dt_ms) {
         if (dt_ms < 0 || buf.speed == 0 || buf.instant_skip) {
             buf.revealed_progress = static_cast<float>(buf.total_reveal_steps);
         } else if (dt_ms > 0) {
-            const float cps = static_cast<float>(std::max(1, buf.speed));
-            buf.revealed_progress =
-                std::min(static_cast<float>(buf.total_reveal_steps),
-                         buf.revealed_progress + cps * (static_cast<float>(dt_ms) / 1000.0F));
+            // Exe 0x431060: speed > 0 is delay in ms per character (snappy 1000/speed cps).
+            const float step_chars = static_cast<float>(dt_ms) / static_cast<float>(buf.speed);
+            buf.revealed_progress = std::min(static_cast<float>(buf.total_reveal_steps),
+                                             buf.revealed_progress + step_chars);
         }
         const auto new_steps = static_cast<uint32_t>(buf.revealed_progress);
         if (new_steps != buf.last_rasterized_steps) {
@@ -592,6 +629,9 @@ bool TextRenderer::Tick(int32_t dt_ms) {
 }
 
 bool TextRenderer::HasActiveReveals() const noexcept {
+    if (defer_layout_) {
+        return false;
+    }
     for (const auto& buf : buffers_) {
         if (!buf.paused && static_cast<uint32_t>(buf.revealed_progress) < buf.total_reveal_steps) {
             return true;
@@ -612,12 +652,35 @@ const TextBuffer* TextRenderer::PrepareSurface(int32_t slot) {
         return nullptr;
     }
     auto& buf = buffers_[static_cast<size_t>(slot)];
+    if (buf.layout_dirty) {
+        RebuildLayout(buf);
+        buf.layout_dirty = false;
+        buf.revealed_progress = static_cast<float>(buf.total_reveal_steps);
+        buf.surface_dirty = true;
+    }
     const uint32_t reveal_limit =
         std::min(buf.total_reveal_steps, static_cast<uint32_t>(buf.revealed_progress));
     if (buf.surface_dirty || reveal_limit != buf.last_rasterized_steps) {
         RasterizeSurface(buf, reveal_limit);
     }
     return &buf;
+}
+
+void TextRenderer::SetDeferLayout(bool defer) {
+    if (defer_layout_ == defer) {
+        return;
+    }
+    defer_layout_ = defer;
+    if (!defer_layout_) {
+        for (auto& buf : buffers_) {
+            if (buf.layout_dirty) {
+                RebuildLayout(buf);
+                buf.layout_dirty = false;
+                buf.revealed_progress = static_cast<float>(buf.total_reveal_steps);
+                buf.surface_dirty = true;
+            }
+        }
+    }
 }
 
 void TextRenderer::RebuildLayout(TextBuffer& buf) {

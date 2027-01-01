@@ -70,6 +70,7 @@ struct JniVideoBridge {
     jmethodID stop_mid = nullptr;
     jmethodID bind_tex_mid = nullptr;
     jmethodID update_tex_mid = nullptr;
+    jmethodID has_frame_mid = nullptr;
     jmethodID get_matrix_mid = nullptr;
 
     void Clear(JNIEnv* env) {
@@ -82,6 +83,7 @@ struct JniVideoBridge {
         stop_mid = nullptr;
         bind_tex_mid = nullptr;
         update_tex_mid = nullptr;
+        has_frame_mid = nullptr;
         get_matrix_mid = nullptr;
     }
 
@@ -135,6 +137,18 @@ struct JniVideoBridge {
         }
         DetachIfNeeded(attached);
         return updated == JNI_TRUE;
+    }
+
+    bool HasRenderedFrame() const {
+        bool attached = false;
+        JNIEnv* env = AttachThread(attached);
+        if (env == nullptr || global_ref == nullptr || has_frame_mid == nullptr) {
+            DetachIfNeeded(attached);
+            return false;
+        }
+        const jboolean ready = env->CallBooleanMethod(global_ref, has_frame_mid);
+        DetachIfNeeded(attached);
+        return ready == JNI_TRUE;
     }
 };
 
@@ -266,6 +280,7 @@ struct AppLoopContext {
         0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
     };
     bool has_window = false;
+    bool first_frame_drawn = false;
     bool resumed = false;
     bool running = true;
 };
@@ -462,6 +477,7 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
         case APP_CMD_INIT_WINDOW:
             if (ctx->egl.Init(app)) {
                 ctx->has_window = true;
+                ctx->first_frame_drawn = false;
                 if (ctx->renderer.OnSurfaceCreated()) {
                     ctx->renderer.OnSurfaceChanged(ctx->egl.width, ctx->egl.height);
                     CreateVideoOesTexture(*ctx);
@@ -570,6 +586,7 @@ JNIEXPORT void JNICALL Java_com_whiteeternity_game_MainActivity_nativeConfigureR
             rt.jni_video.stop_mid = env->GetMethodID(cls, "stopMovie", "()V");
             rt.jni_video.bind_tex_mid = env->GetMethodID(cls, "bindExternalTexture", "(I)V");
             rt.jni_video.update_tex_mid = env->GetMethodID(cls, "updateTextureOnGlThread", "()Z");
+            rt.jni_video.has_frame_mid = env->GetMethodID(cls, "hasRenderedFrame", "()Z");
             rt.jni_video.get_matrix_mid = env->GetMethodID(cls, "getTransformMatrix", "()[F");
             env->DeleteLocalRef(cls);
         }
@@ -677,7 +694,8 @@ void android_main(android_app* app) {
         const bool animating =
             ctx.has_window && ctx.resumed &&
             (mode == we::RenderMode::kActiveAnimating || rt.wake_requested.exchange(false) ||
-             rt.engine.Scene().NeedsRedraw() || rt.engine.Input().HasPendingInput());
+             rt.engine.Scene().NeedsRedraw() || rt.engine.Input().HasPendingInput() ||
+             rt.engine.NeedsImmediateTick());
 
         int timeout_ms = -1;
         if (animating) {
@@ -726,18 +744,19 @@ void android_main(android_app* app) {
         }
 
         bool video_updated = false;
+        bool video_frame_ready = false;
         if (ctx.video_oes_tex != 0 && rt.engine.Video().IsPlaying()) {
             video_updated = rt.jni_video.UpdateTextureAndMatrix(ctx.video_st_matrix);
+            video_frame_ready = rt.jni_video.HasRenderedFrame();
         }
 
-        const bool must_draw = animating || video_updated ||
-                               mode == we::RenderMode::kActiveAnimating ||
-                               rt.engine.Scene().NeedsRedraw();
+        const bool must_draw =
+            video_updated || rt.engine.Scene().NeedsRedraw() || !ctx.first_frame_drawn;
         if (must_draw && ctx.renderer.IsReady()) {
-            ctx.renderer.RenderFrame(rt.engine.Scene(),
-                                     rt.engine.Video().IsPlaying() ? ctx.video_oes_tex : 0,
+            ctx.renderer.RenderFrame(rt.engine.Scene(), video_frame_ready ? ctx.video_oes_tex : 0,
                                      ctx.video_st_matrix.data());
             rt.engine.Scene().ClearRedrawFlag();
+            ctx.first_frame_drawn = true;
             ctx.egl.Swap();
         }
     }

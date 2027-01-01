@@ -1,6 +1,7 @@
 #include "we/engine_api.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace we {
@@ -121,11 +122,37 @@ RenderMode Engine::Tick(double dt_ms) noexcept {
         const auto clamped_dt = static_cast<int32_t>(std::clamp(dt_ms, 0.0, 50.0));
         (void)vm_->StepFrame(clamped_dt);
 
+        // Fast-forward turbo loop: when Ctrl-hold or in-game SKIP mode is active, run up to 24
+        // additional VM frames within an ~8 ms wall-clock budget per 60 Hz display frame, stopping
+        // immediately on choices, menus, unread boundaries, video playback, or skip release.
+        if (vm_->IsFastSkipping()) {
+            constexpr int32_t kMaxTurboSubSteps = 24;
+            constexpr int64_t kTurboBudgetUs = 8000;
+            const auto start_tp = std::chrono::steady_clock::now();
+            const int32_t sub_dt = clamped_dt > 0 ? clamped_dt : 16;
+            input_.EndFrame();  // Clear one-shot Down/Up edges while keeping held kCtrl active.
+            scene_.SetDeferImageDecode(true);
+            for (int32_t step = 0; step < kMaxTurboSubSteps; ++step) {
+                if (!vm_->IsRunning() || vm_->HasExitRequested() || !vm_->IsFastSkipping() ||
+                    video_.IsPlaying()) {
+                    break;
+                }
+                (void)vm_->StepFrame(sub_dt);
+                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - start_tp)
+                                            .count();
+                if (elapsed_us >= kTurboBudgetUs) {
+                    break;
+                }
+            }
+            scene_.SetDeferImageDecode(false);
+        }
+
         const bool video_frame = video_.ConsumeFrameAvailable();
         scene_.SetVideoFrameActive(video_.IsPlaying());
 
-        const bool active =
-            dirty_ || video_frame || scene_.NeedsRedraw() || input_.HasPendingInput();
+        const bool active = dirty_ || video_frame || scene_.NeedsRedraw() ||
+                            input_.HasPendingInput() || vm_->NeedsImmediateTick();
         dirty_ = false;
         return active ? RenderMode::kActiveAnimating : RenderMode::kIdleStatic;
     }
@@ -139,6 +166,10 @@ RenderMode Engine::Tick(double dt_ms) noexcept {
 
 bool Engine::HasExitRequested() const noexcept {
     return vm_ != nullptr && vm_->HasExitRequested();
+}
+
+bool Engine::NeedsImmediateTick() const noexcept {
+    return vm_ != nullptr && vm_->NeedsImmediateTick();
 }
 
 const char* Engine::VersionString() noexcept {

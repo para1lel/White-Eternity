@@ -65,12 +65,14 @@ class MockRenderBackend final : public IRenderBackend {
         last_prim_hit_y = curs_y;
         return prim_hit_result;
     }
-    void MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms, int32_t,
-                     int32_t) override {
+    void MotionAlpha(int32_t prim_id, int32_t from_a, int32_t to_a, int32_t dur_ms, int32_t ease,
+                     int32_t ignore_skip) override {
         last_motion_alpha_prim = prim_id;
         last_motion_alpha_from = from_a;
         last_motion_alpha_to = to_a;
         last_motion_alpha_dur = dur_ms;
+        last_motion_alpha_ease = ease;
+        last_motion_alpha_ignore_skip = ignore_skip;
     }
     void MotionAlphaStop(int32_t) override {}
     bool MotionAlphaTest(int32_t) const override { return false; }
@@ -92,7 +94,10 @@ class MockRenderBackend final : public IRenderBackend {
     void MotionMoveZStop(int32_t) override {}
     bool MotionMoveZTest(int32_t) const override { return false; }
     void MotionPause(int32_t, bool) override {}
-    void DissolveStart(const DissolveParams& p) override { dissolve_remaining_ms = p.duration_ms; }
+    void DissolveStart(const DissolveParams& p) override {
+        last_dissolve = p;
+        dissolve_remaining_ms = p.duration_ms;
+    }
     bool IsDissolveActive() const override { return dissolve_remaining_ms > 0; }
     void DissolveFinish() override { dissolve_remaining_ms = 0; }
     void SnowConfigure(const SnowParams&) override {}
@@ -125,11 +130,11 @@ class MockRenderBackend final : public IRenderBackend {
     void TextRepaint() override {}
     void TextShadowDist(int32_t, int32_t) override {}
     void TextSize(int32_t, int32_t, int32_t) override {}
-    void TextSkip(int32_t, bool) override {}
+    void TextSkip(int32_t, bool instant) override { last_text_skip = instant; }
     void TextSpace(int32_t, int32_t, int32_t) override {}
-    void TextSpeed(int32_t, int32_t) override {}
+    void TextSpeed(int32_t, int32_t speed) override { last_text_speed = speed; }
     void TextSuspendChr(int32_t, std::string_view) override {}
-    bool TextTest(int32_t) const override { return false; }
+    bool TextTest(int32_t) const override { return text_test_active; }
     void LipAnim(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) override {}
     void LipSync(int32_t, int32_t) override {}
     SaveThumbnail CaptureThumbnail(uint32_t w, uint32_t h) override {
@@ -161,6 +166,12 @@ class MockRenderBackend final : public IRenderBackend {
     int32_t last_motion_alpha_from = 0;
     int32_t last_motion_alpha_to = 0;
     int32_t last_motion_alpha_dur = 0;
+    int32_t last_motion_alpha_ease = -1;
+    int32_t last_motion_alpha_ignore_skip = -1;
+    DissolveParams last_dissolve{};
+    int32_t last_text_speed = -999;
+    bool last_text_skip = false;
+    bool text_test_active = false;
     int32_t last_prim_draw_id = -1;
     bool last_prim_draw_visible = true;
     std::vector<uint8_t> serialized_scene;
@@ -174,10 +185,10 @@ class MockAudioBackend final : public IAudioBackend {
     }
     void AudioPlay(int32_t slot, bool loop) override { audio_plays.emplace_back(slot, loop); }
     void AudioStop(int32_t, int32_t) override {}
-    int32_t AudioState(int32_t) const override { return 0; }
+    int32_t AudioState(int32_t) const override { return audio_state_result; }
     void AudioType(int32_t, AudioCategory) override {}
     void AudioVol(int32_t, int32_t, int32_t) override {}
-    void AudioSilentOn(bool) override {}
+    void AudioSilentOn(bool) override { ++audio_silent_calls; }
     void SoundLoad(int32_t slot, std::string_view p) override {
         if (!p.empty()) sound_loads.emplace_back(slot, std::string(p));
     }
@@ -187,8 +198,11 @@ class MockAudioBackend final : public IAudioBackend {
     void SoundTypeVol(AudioCategory, int32_t) override {}
     void SoundVol(int32_t, int32_t, int32_t) override {}
     void SoundMasterVol(int32_t) override {}
-    void SoundSilentOn(bool) override {}
+    void SoundSilentOn(bool) override { ++sound_silent_calls; }
 
+    int32_t audio_state_result = 0;
+    int32_t audio_silent_calls = 0;
+    int32_t sound_silent_calls = 0;
     std::vector<std::pair<int32_t, std::string>> audio_loads;
     std::vector<std::pair<int32_t, bool>> audio_plays;
     std::vector<std::pair<int32_t, std::string>> sound_loads;
@@ -938,6 +952,177 @@ TEST(FvpVmTest, SaveCreateThreadNextWriteDataAndLoadResumesWithTempTrue) {
     EXPECT_EQ(qvm.GetGlobalInt(6), expected_tm.tm_wday);  // cmd 10 = wDayOfWeek (0..6)
     EXPECT_EQ(qvm.GetGlobalInt(7), expected_tm.tm_hour);  // cmd 11 = wHour (0..23)
     EXPECT_EQ(qvm.GetGlobalInt(8), expected_tm.tm_min);   // cmd 12 = wMinute (0..59)
+}
+
+TEST(FvpVmTest, AudioSilentOnNonMutingAudioStateBoolAndSkipVoiceSuppression) {
+    // Syscalls: 0=AudioType(2), 1=AudioLoad(2), 2=AudioPlay(2), 3=AudioSilentOn(1),
+    //           4=AudioState(1), 5=ThreadNext(0)
+    // Frame 1 (normal): AudioType(3, 0/*kVoice*/); AudioSilentOn(3); AudioLoad(3, "voice/001");
+    //                   AudioPlay(3, 0); G[0] = (AudioState(3) == Bool(true)); ThreadNext()
+    // Frame 2 (Ctrl held -> fast-skip): AudioLoad(3, "voice/002"); AudioPlay(3, 0);
+    //                                   AudioType(0, 1/*kBgm*/); AudioLoad(0, "BGM/001"); ret
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    auto push_str = [&](std::string_view s) {
+        code.push_back(0x0e);
+        code.push_back(static_cast<uint8_t>(s.size() + 1u));
+        code.insert(code.end(), s.begin(), s.end());
+        code.push_back('\0');
+    };
+    code.insert(code.end(), {0x01, 0, 0});  // initstack
+    // AudioType(3, 0)
+    code.insert(code.end(), {0x0c, 3, 0x0c, 0});
+    push_sc(0);
+    // AudioSilentOn(3) — must NOT mute!
+    code.insert(code.end(), {0x0c, 3});
+    push_sc(3);
+    // AudioLoad(3, "voice/001"), AudioPlay(3, 0)
+    code.insert(code.end(), {0x0c, 3});
+    push_str("voice/001");
+    push_sc(1);
+    code.insert(code.end(), {0x0c, 3, 0x08});
+    push_sc(2);
+    // G[0] = (AudioState(3) == Bool(true))
+    code.insert(code.end(), {0x0c, 3});
+    push_sc(4);
+    code.insert(code.end(), {0x14, 0x09, 0x22, 0x15, 0, 0});
+    // ThreadNext()
+    push_sc(5);
+    // Frame 2 (fast-skip active): voice/002 must be suppressed, BGM/001 must still load!
+    code.insert(code.end(), {0x0c, 3});
+    push_str("voice/002");
+    push_sc(1);
+    code.insert(code.end(), {0x0c, 3, 0x08});
+    push_sc(2);
+    code.insert(code.end(), {0x0c, 0, 0x0c, 1});
+    push_sc(0);
+    code.insert(code.end(), {0x0c, 0});
+    push_str("BGM/001");
+    push_sc(1);
+    code.push_back(0x04);
+
+    const auto bin = BuildSyntheticHcb(code, 4,
+                                       {{2, "AudioType"},
+                                        {2, "AudioLoad"},
+                                        {2, "AudioPlay"},
+                                        {1, "AudioSilentOn"},
+                                        {1, "AudioState"},
+                                        {0, "ThreadNext"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockAudioBackend audio;
+    MockInputBackend input;
+    audio.audio_state_result = 1;
+    FvpVm vm(&prog, VmBackends{.audio = &audio, .input = &input});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(audio.audio_silent_calls, 0);
+    EXPECT_TRUE(FvpVm::IsTruthy(vm.GetGlobal(0)));
+    ASSERT_EQ(audio.audio_loads.size(), 1u);
+    EXPECT_EQ(audio.audio_loads[0].second, "voice/001");
+    ASSERT_EQ(audio.audio_plays.size(), 1u);
+
+    // Frame 2 with Ctrl held: IsFastSkipping() suppresses voice/002, keeps BGM/001.
+    input.state = InputBitMask(InputBit::kCtrl);
+    EXPECT_TRUE(vm.IsFastSkipping());
+    (void)vm.StepFrame(16);
+    ASSERT_EQ(audio.audio_loads.size(), 2u);
+    EXPECT_EQ(audio.audio_loads[1].second, "BGM/001");
+    EXPECT_EQ(audio.audio_plays.size(), 1u);
+}
+
+TEST(FvpVmTest, DissolveArgOrderMotionAlphaBoolTypeTextSpeedTimersAndFastSkip) {
+    // Syscalls: 0=Dissolve(7), 1=DissolveWait(1), 2=MotionAlpha(6), 3=TextSpeed(2),
+    //           4=TextSkip(2), 5=TimerSet(2), 6=TimerGet(2), 7=ThreadSleep(1), 8=ThreadNext(0)
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8u) & 0xFFu));
+    };
+    code.insert(code.end(), {0x01, 0, 0});  // initstack
+    // Dissolve(500, color_id=1, Null, Null, Null, Null, Null) -> type=3, dur=500, p3=1
+    code.insert(code.end(), {0x0b, 0xF4, 0x01, 0x0c, 1, 0x08, 0x08, 0x08, 0x08, 0x08});
+    push_sc(0);
+    // DissolveWait(Null) -> non-blocking query Bool(true) -> G[0]
+    code.push_back(0x08);
+    push_sc(1);
+    code.insert(code.end(), {0x14, 0x15, 0, 0});
+    // MotionAlpha(551, 0, 255, 200, Bool(true), Null) -> arg4 Bool(true) MUST map to type=0!
+    code.insert(code.end(),
+                {0x0b, 0x27, 0x02, 0x0c, 0, 0x0b, 0xFF, 0x00, 0x0b, 0xC8, 0x00, 0x09, 0x08});
+    push_sc(2);
+    // TextSpeed(0, -1) -> reads system_flags[0]==0 -> instant (0)
+    code.insert(code.end(), {0x0c, 0, 0x0c, 0xFF});
+    push_sc(3);
+    // TextSkip(0, 3) -> stores mask 3, does NOT latch permanent instant skip!
+    code.insert(code.end(), {0x0c, 0, 0x0c, 3});
+    push_sc(4);
+    // TimerSet(1, 1000)
+    code.insert(code.end(), {0x0c, 1, 0x0b, 0xE8, 0x03});
+    push_sc(5);
+    // ThreadNext()
+    push_sc(8);
+    // Frame 2: TimerGet(1, 100) -> G[1] (after 250ms = 25); ThreadSleep(2000)
+    code.insert(code.end(), {0x0c, 1, 0x0c, 100});
+    push_sc(6);
+    code.insert(code.end(), {0x14, 0x15, 1, 0});
+    code.insert(code.end(), {0x0b, 0xD0, 0x07});
+    push_sc(7);
+    // Frame 3 (with Ctrl fast-skip): wakes immediately from ThreadSleep(2000), sets G[2]=99!
+    code.insert(code.end(), {0x0c, 99, 0x15, 2, 0});
+    code.push_back(0x04);
+
+    const auto bin = BuildSyntheticHcb(code, 4,
+                                       {{7, "Dissolve"},
+                                        {1, "DissolveWait"},
+                                        {6, "MotionAlpha"},
+                                        {2, "TextSpeed"},
+                                        {2, "TextSkip"},
+                                        {2, "TimerSet"},
+                                        {2, "TimerGet"},
+                                        {1, "ThreadSleep"},
+                                        {0, "ThreadNext"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    MockRenderBackend render;
+    MockInputBackend input;
+    render.text_test_active = true;
+    FvpVm vm(&prog, VmBackends{.render = &render, .input = &input});
+    ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+
+    // Frame 1 (250ms): verify Dissolve args, MotionAlpha Bool->0, TextSpeed(-1)->0, TextSkip(3)
+    ASSERT_TRUE(vm.StepFrame(250));
+    EXPECT_EQ(render.last_dissolve.type, 3);
+    EXPECT_EQ(render.last_dissolve.duration_ms, 500);
+    EXPECT_EQ(render.last_dissolve.p3, 1);
+    EXPECT_TRUE(FvpVm::IsTruthy(vm.GetGlobal(0)));
+    EXPECT_EQ(render.last_motion_alpha_prim, 551);
+    EXPECT_EQ(render.last_motion_alpha_ease, 0);
+    EXPECT_EQ(render.last_text_speed, 0);
+    EXPECT_FALSE(render.last_text_skip);
+
+    // Frame 2: TimerGet(1, 100) == 25, click triggers per-line TextSkip, thread enters sleep(2000).
+    input.down = InputBitMask(InputBit::kMouseLeft);
+    ASSERT_TRUE(vm.StepFrame(16));
+    EXPECT_EQ(vm.GetGlobalInt(1), 25);
+    EXPECT_TRUE(render.last_text_skip);
+    EXPECT_TRUE(vm.NeedsImmediateTick());
+    EXPECT_EQ(vm.GetGlobalInt(2), 0);
+
+    // Frame 3: Ctrl held -> IsFastSkipping() wakes ThreadSleep(2000) immediately!
+    input.down = 0;
+    input.state = InputBitMask(InputBit::kCtrl);
+    EXPECT_TRUE(vm.IsFastSkipping());
+    (void)vm.StepFrame(16);
+    EXPECT_EQ(vm.GetGlobalInt(2), 99);
 }
 
 }  // namespace

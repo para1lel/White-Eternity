@@ -97,6 +97,8 @@ class GlesRenderer {
     uint32_t prev_tex_ = 0;
     uint32_t dissolve_fbo_ = 0;
     uint32_t dissolve_tex_ = 0;
+    uint32_t last_present_fbo_ = 0;
+    bool has_presented_frame_ = false;
 
     std::list<GpuTexEntry> tex_lru_;
     std::unordered_map<std::string, std::list<GpuTexEntry>::iterator> tex_map_;

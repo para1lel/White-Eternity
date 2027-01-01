@@ -134,9 +134,10 @@ struct TextBuffer {
     bool outline_enabled = true;
     bool shadow_enabled = true;
 
-    int32_t speed = 60;  // Characters per second (0 = instant)
+    int32_t speed = 16;  // Delay in ms/char (0 = instant, per WhiteEternity_FHD.exe 0x431060)
     bool paused = false;
     bool instant_skip = false;
+    bool layout_dirty = false;
 
     std::unordered_set<uint32_t> kinsoku;
     std::string raw_utf8;
@@ -200,12 +201,17 @@ class TextRenderer {
     void ResetForRestore();
     void RestoreBufferState(int32_t slot, const TextBuffer& saved);
 
+    // Fast-forward turbo optimization: defer FreeType layout while skipping throwaway lines.
+    void SetDeferLayout(bool defer);
+    [[nodiscard]] bool IsLayoutDeferred() const noexcept { return defer_layout_; }
+
    private:
     GlyphAtlas atlas_;
     std::array<TextBuffer, kMaxTextBuffers> buffers_;
     std::unordered_map<int32_t, ColorRgba> palette_;
     std::vector<GaijiEntry> gaiji_;
     int32_t active_font_idx_ = 0;
+    bool defer_layout_ = false;
 
     [[nodiscard]] static bool ValidSlot(int32_t slot) noexcept {
         return slot >= 0 && std::cmp_less(slot, kMaxTextBuffers);

@@ -101,6 +101,10 @@ StatusCode FvpVm::Reset() {
     arrays_.clear();
     timers_.clear();
     timers_suspended_ = false;
+    audio_slot_categories_ = {AudioCategory::kBgm, AudioCategory::kBgm, AudioCategory::kBgm,
+                              AudioCategory::kVoice};
+    text_skip_masks_.fill(0);
+    text_uses_system_speed_.fill(false);
     history_.clear();
     pending_save_.reset();
     pending_save_title_cp932_.clear();
@@ -115,6 +119,7 @@ StatusCode FvpVm::Reset() {
     stats_ = VmStats{};
     exit_requested_ = false;
     in_title_menu_ = false;
+    ctrl_masked_ = false;
     control_pulse_pending_ = false;
     exit_mode_ = 0;
 
@@ -266,6 +271,52 @@ int32_t FvpVm::ActiveThreadCount() const noexcept {
     return n;
 }
 
+int32_t FvpVm::ResolveSystemTextSpeedMs() const noexcept {
+    // Verified at WhiteEternity_FHD.exe 0x431066..0x431084:
+    // TextSpeed(slot, -1) delegates to system_flags[0] (0 = instant, >0 = proportional delay).
+    const uint32_t flag0 = global_save_.system_flags[0];
+    return flag0 == 0u ? 0 : static_cast<int32_t>(flag0 * 20u);
+}
+
+bool FvpVm::IsFastSkipping() const noexcept {
+    if (!running_ || in_title_menu_ || ctrl_masked_) {
+        return false;
+    }
+    if (backends_.video != nullptr && backends_.video->MovieState(1) == 0) {
+        return false;
+    }
+    const bool ctrl_held = backends_.input != nullptr &&
+                           (backends_.input->InputGetState() & InputBitMask(InputBit::kCtrl)) != 0u;
+    if (ctrl_held) {
+        return true;
+    }
+    // Verified in BOTH WhiteEternity.hcb (G[1884] = 1867 + 17) and AstralAirFinale.hcb
+    // (G[1952] = 1935 + 17): in-game SKIP mode toggle lives at volatile_global_count + 17
+    // and is automatically cleared by the HCB script on unread boundary, choice, or menu.
+    if (program_ != nullptr) {
+        const uint32_t skip_idx = program_->volatile_global_count + 17u;
+        if (skip_idx < globals_.size() && GetGlobalInt(static_cast<uint16_t>(skip_idx)) == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FvpVm::NeedsImmediateTick() const noexcept {
+    if (!running_) {
+        return false;
+    }
+    if (IsFastSkipping() || control_pulse_pending_ || pending_save_capture_) {
+        return true;
+    }
+    for (const auto& th : threads_) {
+        if (th.active && (th.wait_ms > 0 || th.waiting_dissolve)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 RawFvpValue& FvpVm::AccessLocal(Thread& t, int8_t idx) {
     static RawFvpValue dummy_null{};
     if (t.frames.empty()) {
@@ -399,6 +450,7 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
     }
 
     // 1. Run cooperative threads 0..31 (matching WhiteEternity_FHD.exe 0x43f652).
+    const bool fast_skip_pre = IsFastSkipping();
     load_triggered_ = false;
     bool any_active = false;
     for (uint32_t tid = 0; tid < kMaxThreads; ++tid) {
@@ -406,7 +458,7 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
             continue;
         }
         any_active = true;
-        if (!RunThread(tid, dt_ms, max_insns_per_thread)) {
+        if (!RunThread(tid, dt_ms, max_insns_per_thread, fast_skip_pre)) {
             running_ = false;
             return false;
         }
@@ -447,20 +499,57 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
         pending_save_write_slot_.reset();
     }
 
-    // 2. Advance millisecond timers (unless suspended).
+    const bool fast_skip = fast_skip_pre || IsFastSkipping();
+
+    // 2. Advance countdown/elapsed timers (matching WhiteEternity_FHD.exe 0x436ec0).
     if (!timers_suspended_ && dt_ms > 0) {
-        for (auto& [id, ms] : timers_) {
-            ms += dt_ms;
+        for (auto& [id, ts] : timers_) {
+            if (!ts.active) {
+                continue;
+            }
+            if (fast_skip && ts.duration_ms > 0) {
+                ts.elapsed_ms = ts.duration_ms;
+                ts.active = false;
+                continue;
+            }
+            ts.elapsed_ms += dt_ms;
+            if (ts.duration_ms > 0 && ts.elapsed_ms >= ts.duration_ms) {
+                ts.elapsed_ms = ts.duration_ms;
+                ts.active = false;
+            }
         }
     }
 
-    // 3. Advance render animations. Ctrl (InputBit::kCtrl) or one-shot ControlPulse negates dt_ms
-    //    to fast-complete animations (verified at WhiteEternity_FHD.exe 0x43f6d6 & 0x43f6df).
+    // 2b. Per-line TextSkip click-to-complete (matching WhiteEternity_FHD.exe 0x431084..0x4310ac).
+    if (backends_.render != nullptr && backends_.input != nullptr) {
+        const uint32_t down = backends_.input->InputGetDown();
+        if (down != 0u) {
+            constexpr uint32_t kConfirmSkipBits =
+                InputBitMask(InputBit::kMouseLeft) | InputBitMask(InputBit::kReturn);
+            constexpr uint32_t kCancelSkipBits =
+                InputBitMask(InputBit::kMouseRight) | InputBitMask(InputBit::kEscape);
+            for (uint32_t slot = 0; slot < kMaxTextBuffers; ++slot) {
+                const uint8_t mask = text_skip_masks_[slot];
+                if (mask == 0u) {
+                    continue;
+                }
+                const uint32_t trigger = ((mask & 1u) != 0u ? kConfirmSkipBits : 0u) |
+                                         ((mask & 2u) != 0u ? kCancelSkipBits : 0u);
+                if ((down & trigger) != 0u &&
+                    backends_.render->TextTest(static_cast<int32_t>(slot))) {
+                    backends_.render->TextSkip(static_cast<int32_t>(slot), true);
+                }
+            }
+        }
+    }
+
+    // 3. Advance render animations. Ctrl (InputBit::kCtrl), active FVP SKIP mode, or one-shot
+    //    ControlPulse negates dt_ms to fast-complete animations (verified at 0x43f6d6 & 0x43f6df).
     int32_t anim_dt = dt_ms;
     const bool ctrl_held = backends_.input != nullptr &&
                            (backends_.input->InputGetState() & InputBitMask(InputBit::kCtrl)) != 0u;
-    if (ctrl_held || control_pulse_pending_) {
-        anim_dt = -dt_ms;
+    if (ctrl_held || fast_skip || control_pulse_pending_) {
+        anim_dt = (dt_ms > 0) ? -dt_ms : (dt_ms < 0 ? dt_ms : -16);
     }
     control_pulse_pending_ = false;
     if (backends_.render != nullptr) {
@@ -474,19 +563,26 @@ bool FvpVm::StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread) {
     return running_;
 }
 
-bool FvpVm::RunThread(uint32_t tid, int32_t dt_ms, uint32_t max_insns) {
+bool FvpVm::RunThread(uint32_t tid, int32_t dt_ms, uint32_t max_insns, bool fast_skip) {
     Thread& t = threads_[tid];
     if (!t.active) {
         return true;
     }
     if (t.wait_ms > 0) {
-        t.wait_ms -= dt_ms;
-        if (t.wait_ms > 0) {
-            return true;
+        if (fast_skip) {
+            t.wait_ms = 0;
+        } else {
+            t.wait_ms -= dt_ms;
+            if (t.wait_ms > 0) {
+                return true;
+            }
+            t.wait_ms = 0;
         }
-        t.wait_ms = 0;
     }
     if (t.waiting_dissolve) {
+        if (fast_skip && backends_.render != nullptr && backends_.render->IsDissolveActive()) {
+            backends_.render->DissolveFinish();
+        }
         if (backends_.render != nullptr && backends_.render->IsDissolveActive()) {
             return true;
         }

@@ -213,32 +213,53 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         // ---- Audio (BGM / BGM2 / Voice / Voice_SV) ----
         case SyscallOp::kAudioLoad:
             if (aud != nullptr) {
-                aud->AudioLoad(AsInt(a[0]), ResolveRawString(a[1]));
+                const int32_t slot = AsInt(a[0]);
+                // Per WhiteEternity_FHD.exe 0x441069..0x441085: suppress loading voice streams
+                // (category == kVoice) during fast-skip to avoid wasted Opus decode CPU.
+                if (slot >= 0 && slot < 4 &&
+                    audio_slot_categories_[slot] == AudioCategory::kVoice && IsFastSkipping()) {
+                    aud->AudioStop(slot, 0);
+                    return;
+                }
+                aud->AudioLoad(slot, ResolveRawString(a[1]));
             }
             return;
         case SyscallOp::kAudioPlay:
             if (aud != nullptr) {
-                aud->AudioPlay(AsInt(a[0]), as_flag(a[1]));
+                const int32_t slot = AsInt(a[0]);
+                if (slot >= 0 && slot < 4 &&
+                    audio_slot_categories_[slot] == AudioCategory::kVoice && IsFastSkipping()) {
+                    return;
+                }
+                aud->AudioPlay(slot, as_flag(a[1]));
             }
             return;
         case SyscallOp::kAudioSilentOn:
-            if (aud != nullptr) {
-                aud->AudioSilentOn(as_flag(a[0]));
-            }
+            // Verified at WhiteEternity_FHD.exe 0x439d30: AudioSilentOn(slot_id) sets ONLY the
+            // per-slot save-resume flag [ch+0x14]=1 ("do not replay finished voice on Load").
+            // It NEVER globally mutes audio playback (WhiteEternity.hcb:05d243 calls it with
+            // G[216]=3 after every dialogue line!).
             return;
         case SyscallOp::kAudioState:
-            t.temp = MakeInt(aud != nullptr ? aud->AudioState(AsInt(a[0])) : 0);
+            // Verified at WhiteEternity_FHD.exe 0x439da8: returns Bool(true)/Null, NOT Int(1/0)!
+            t.temp = MakeBool(aud != nullptr && aud->AudioState(AsInt(a[0])) != 0);
             return;
         case SyscallOp::kAudioStop:
             if (aud != nullptr) {
                 aud->AudioStop(AsInt(a[0]), AsInt(a[1]));
             }
             return;
-        case SyscallOp::kAudioType:
+        case SyscallOp::kAudioType: {
+            const int32_t slot = AsInt(a[0]);
+            const auto cat = static_cast<AudioCategory>(AsInt(a[1]));
+            if (slot >= 0 && slot < 4) {
+                audio_slot_categories_[slot] = cat;
+            }
             if (aud != nullptr) {
-                aud->AudioType(AsInt(a[0]), static_cast<AudioCategory>(AsInt(a[1])));
+                aud->AudioType(slot, cat);
             }
             return;
+        }
         case SyscallOp::kAudioVol:
             if (aud != nullptr) {
                 aud->AudioVol(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
@@ -262,9 +283,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             }
             return;
         case SyscallOp::kSoundSilentOn:
-            if (aud != nullptr) {
-                aud->SoundSilentOn(as_flag(a[0]));
-            }
+            // Verified at WhiteEternity_FHD.exe 0x43c650: per-slot save-resume flag, never global
+            // mute.
             return;
         case SyscallOp::kSoundStop:
             if (aud != nullptr) {
@@ -431,8 +451,13 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         // checked via `cmp byte ptr [arg], 0` (IsTruthy), NEVER a loop mode.
         case SyscallOp::kMotionAlpha:
             if (ren != nullptr) {
+                // Per WhiteEternity_FHD.exe 0x43a949: arg4 (type) checks `cmp byte ptr [a4], 2`
+                // (ValueTag::kInt only!). Bool(true) (pushed by HCB on every dialogue line!) is
+                // NOT kInt and MUST default to type=0 (linear), never type=1 (step-hold alpha=0!).
+                const int32_t alpha_type =
+                    (a[4].tag == static_cast<uint8_t>(ValueTag::kInt)) ? AsInt(a[4]) : 0;
                 ren->MotionAlpha(AsInt(a[0]), motion_val(a[1]), motion_val(a[2]), AsInt(a[3]),
-                                 AsInt(a[4]), IsTruthy(a[5]) ? 1 : 0);
+                                 alpha_type, IsTruthy(a[5]) ? 1 : 0);
             }
             return;
         case SyscallOp::kMotionAlphaStop:
@@ -507,23 +532,62 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
 
         case SyscallOp::kDissolve:
             if (ren != nullptr) {
+                // Verified at WhiteEternity_FHD.exe 0x43a010..0x43a19a:
+                //   a[0] = duration_ms (kInt in 1..300000)
+                //   a[1] = color_id (kInt 1..255 -> type 3 fade-to-color + hold type 1),
+                //          string (mask path -> type 4 sharp / type 5 soft / type 6 crossfade),
+                //          or Null (-> type 2 fade-out from held color curtain)
+                //   a[2] = blur/soft flag (Bool(true) -> type 5)
+                //   a[3..6] = optional (x, y, w, h) rect
+                if (a[0].tag != static_cast<uint8_t>(ValueTag::kInt)) {
+                    return;
+                }
+                const int32_t dur_ms = AsInt(a[0]);
+                if (dur_ms < 1 || dur_ms > 300000) {
+                    return;
+                }
                 DissolveParams dp;
-                dp.type = AsInt(a[0]);
-                dp.mask_path_cp932 = ResolveRawString(a[1]);
-                dp.duration_ms = AsInt(a[2]);
-                dp.p3 = AsInt(a[3]);
-                dp.p4 = AsInt(a[4]);
-                dp.p5 = AsInt(a[5]);
-                dp.p6 = AsInt(a[6]);
+                dp.duration_ms = dur_ms;
+                const auto a1_tag = static_cast<ValueTag>(a[1].tag);
+                if (a1_tag == ValueTag::kInt && AsInt(a[1]) >= 1 && AsInt(a[1]) <= 255) {
+                    dp.type = 3;
+                    dp.p3 = AsInt(a[1]);  // palette color_id
+                    dp.p4 = AsInt(a[3]);
+                    dp.p5 = AsInt(a[4]);
+                    dp.p6 = AsInt(a[5]);
+                } else if (a1_tag == ValueTag::kConstStr || a1_tag == ValueTag::kDynStr) {
+                    dp.mask_path_cp932 = ResolveRawString(a[1]);
+                    if (dp.mask_path_cp932.empty()) {
+                        dp.type = 6;  // Crossfade
+                    } else {
+                        dp.type = (a[2].tag == static_cast<uint8_t>(ValueTag::kBool) &&
+                                   a[2].payload != 0u)
+                                      ? 5
+                                      : 4;
+                    }
+                    dp.p3 = AsInt(a[3]);
+                    dp.p4 = AsInt(a[4]);
+                    dp.p5 = AsInt(a[5]);
+                    dp.p6 = AsInt(a[6]);
+                } else {
+                    dp.type = 2;  // Fade-out from held color curtain
+                }
                 ren->DissolveStart(dp);
             }
             return;
-        case SyscallOp::kDissolveWait:
-            if (ren != nullptr && ren->IsDissolveActive()) {
+        case SyscallOp::kDissolveWait: {
+            // Verified at WhiteEternity_FHD.exe 0x437520:
+            //   a[0] == Null -> non-blocking query returning Bool(active)
+            //   a[0] != Null -> block thread until dissolve transitions out (type <= 1)
+            const bool active = ren != nullptr && ren->IsDissolveActive();
+            if (a[0].tag == static_cast<uint8_t>(ValueTag::kNull)) {
+                t.temp = MakeBool(active);
+            } else if (active) {
                 t.waiting_dissolve = true;
                 t.yielded = true;
             }
             return;
+        }
 
         case SyscallOp::kSnow:
             if (ren != nullptr) {
@@ -599,9 +663,14 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kTextBuff:
             if (ren != nullptr) ren->TextBuff(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
             return;
-        case SyscallOp::kTextClear:
-            if (ren != nullptr) ren->TextClear(AsInt(a[0]));
+        case SyscallOp::kTextClear: {
+            const int32_t slot = AsInt(a[0]);
+            if (ren != nullptr) {
+                ren->TextSkip(slot, false);
+                ren->TextClear(slot);
+            }
             return;
+        }
         case SyscallOp::kTextColor:
             if (ren != nullptr) {
                 ren->TextColor(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]), AsInt(a[3]));
@@ -649,6 +718,7 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             const int32_t slot = AsInt(a[0]);
             const std::string decoded = ResolveDisplayString(a[1]);
             if (ren != nullptr) {
+                ren->TextSkip(slot, false);
                 ren->TextPrint(slot, decoded);
             }
             // Verified at WhiteEternity_FHD.exe 0x43cb56..0x43cb9d:
@@ -669,15 +739,36 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
         case SyscallOp::kTextSize:
             if (ren != nullptr) ren->TextSize(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
             return;
-        case SyscallOp::kTextSkip:
-            if (ren != nullptr) ren->TextSkip(AsInt(a[0]), as_flag(a[1]));
+        case SyscallOp::kTextSkip: {
+            // Verified at WhiteEternity_FHD.exe 0x43cdd0 & 0x431084:
+            // arg1 is a 2-bit input mask (0..3) selecting which buttons skip the current line
+            // on click, NOT a permanent instant-reveal flag!
+            const int32_t slot = AsInt(a[0]);
+            const int32_t mask = AsInt(a[1]);
+            if (slot >= 0 && std::cmp_less(slot, kMaxTextBuffers) && mask >= 0 && mask <= 3) {
+                text_skip_masks_[static_cast<size_t>(slot)] = static_cast<uint8_t>(mask);
+            }
             return;
+        }
         case SyscallOp::kTextSpace:
             if (ren != nullptr) ren->TextSpace(AsInt(a[0]), AsInt(a[1]), AsInt(a[2]));
             return;
-        case SyscallOp::kTextSpeed:
-            if (ren != nullptr) ren->TextSpeed(AsInt(a[0]), AsInt(a[1]));
+        case SyscallOp::kTextSpeed: {
+            // Verified at WhiteEternity_FHD.exe 0x43ce70 & 0x431060:
+            // speed == -1 delegates to system_flags[0] (0 = instant, >0 = delay in ms/char);
+            // speed >= 0 is delay in ms/char directly (0 = instant).
+            const int32_t slot = AsInt(a[0]);
+            const int32_t raw_speed = AsInt(a[1]);
+            const bool use_sys = (raw_speed < 0);
+            if (slot >= 0 && std::cmp_less(slot, kMaxTextBuffers)) {
+                text_uses_system_speed_[static_cast<size_t>(slot)] = use_sys;
+            }
+            const int32_t effective_ms = use_sys ? ResolveSystemTextSpeedMs() : raw_speed;
+            if (ren != nullptr) {
+                ren->TextSpeed(slot, effective_ms);
+            }
             return;
+        }
         case SyscallOp::kTextSuspendChr:
             if (ren != nullptr) ren->TextSuspendChr(AsInt(a[0]), ResolveDisplayString(a[1]));
             return;
@@ -687,7 +778,8 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
 
         // ---- Input & Control ----
         case SyscallOp::kControlMask:
-            if (inp != nullptr) inp->ControlMask(IsTruthy(a[0]) ? 1 : 0);
+            ctrl_masked_ = IsTruthy(a[0]);
+            if (inp != nullptr) inp->ControlMask(ctrl_masked_ ? 1 : 0);
             return;
         case SyscallOp::kControlPulse:
             control_pulse_pending_ = true;
@@ -786,6 +878,14 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             const int32_t idx = AsInt(a[0]);
             if (idx >= 0 && std::cmp_less(idx, kSystemFlagsCount)) {
                 global_save_.system_flags[idx] = static_cast<uint32_t>(AsInt(a[1]));
+                if (idx == 0 && ren != nullptr) {
+                    const int32_t sys_ms = ResolveSystemTextSpeedMs();
+                    for (uint32_t slot = 0; slot < kMaxTextBuffers; ++slot) {
+                        if (text_uses_system_speed_[slot]) {
+                            ren->TextSpeed(static_cast<int32_t>(slot), sys_ms);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1014,12 +1114,39 @@ void FvpVm::InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id) {
             }
             return;
 
-        case SyscallOp::kTimerSet:
-            timers_[AsInt(a[0])] = AsInt(a[1]);
+        case SyscallOp::kTimerSet: {
+            // Verified at WhiteEternity_FHD.exe 0x43cf90: TimerSet(id, dur_ms) starts timer id
+            // with elapsed=0, duration=dur_ms (dur_ms==0 supported as free-running ms timer).
+            const int32_t id = AsInt(a[0]);
+            const int32_t dur_ms = std::clamp(AsInt(a[1]), 0, 100000);
+            timers_[id] = TimerState{.active = true, .elapsed_ms = 0, .duration_ms = dur_ms};
             return;
+        }
         case SyscallOp::kTimerGet: {
-            const auto it = timers_.find(AsInt(a[0]));
-            t.temp = MakeInt(it != timers_.end() ? it->second : 0);
+            // Verified at WhiteEternity_FHD.exe 0x43cec0:
+            //   max_val in [1..10000] -> returns max_val if done, else elapsed * max_val / duration
+            //   otherwise             -> returns raw elapsed_ms (or 0 if countdown completed)
+            const int32_t id = AsInt(a[0]);
+            const auto it = timers_.find(id);
+            const bool has_scale = (a[1].tag == static_cast<uint8_t>(ValueTag::kInt) &&
+                                    AsInt(a[1]) >= 1 && AsInt(a[1]) <= 10000);
+            const int32_t scale = has_scale ? AsInt(a[1]) : 0;
+            if (it == timers_.end()) {
+                t.temp = MakeInt(has_scale ? scale : 0);
+                return;
+            }
+            const TimerState& ts = it->second;
+            if (has_scale) {
+                if (!ts.active || ts.duration_ms <= 0) {
+                    t.temp = MakeInt(scale);
+                } else {
+                    const int64_t scaled =
+                        (static_cast<int64_t>(ts.elapsed_ms) * scale) / ts.duration_ms;
+                    t.temp = MakeInt(static_cast<int32_t>(std::clamp<int64_t>(scaled, 0, scale)));
+                }
+            } else {
+                t.temp = MakeInt(ts.active ? ts.elapsed_ms : 0);
+            }
             return;
         }
         case SyscallOp::kTimerSuspend:

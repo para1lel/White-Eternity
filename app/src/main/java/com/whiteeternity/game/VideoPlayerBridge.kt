@@ -5,6 +5,7 @@ import android.media.MediaPlayer
 import android.util.Log
 import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class VideoPlayerBridge(
     private val assetMount: AssetPackMount,
@@ -16,6 +17,9 @@ class VideoPlayerBridge(
     private var surface: Surface? = null
     private val completed = AtomicBoolean(true)
     private val frameDirty = AtomicBoolean(false)
+    private val firstFrameReady = AtomicBoolean(false)
+    private val movieGeneration = AtomicInteger(0)
+    private var frameDirtyGeneration: Int = 0
     private val transformMatrix = FloatArray(16)
     private var oesTextureId: Int = 0
     private var pausedByLifecycle: Boolean = false
@@ -28,6 +32,10 @@ class VideoPlayerBridge(
                 val st =
                     SurfaceTexture(textureId).apply {
                         setOnFrameAvailableListener {
+                            val gen = movieGeneration.get()
+                            synchronized(lock) {
+                                frameDirtyGeneration = gen
+                            }
                             frameDirty.set(true)
                             onFrameReady()
                         }
@@ -65,6 +73,9 @@ class VideoPlayerBridge(
                     true
                 }
                 mp.prepare()
+                movieGeneration.incrementAndGet()
+                firstFrameReady.set(false)
+                frameDirty.set(false)
                 completed.set(false)
                 pausedByLifecycle = false
                 mp.start()
@@ -113,6 +124,8 @@ class VideoPlayerBridge(
         }
     }
 
+    fun hasRenderedFrame(): Boolean = firstFrameReady.get() && !completed.get()
+
     fun updateTextureOnGlThread(): Boolean {
         if (!frameDirty.getAndSet(false)) {
             return false
@@ -121,6 +134,9 @@ class VideoPlayerBridge(
             val st = surfaceTexture ?: return false
             st.updateTexImage()
             st.getTransformMatrix(transformMatrix)
+            if (!completed.get() && frameDirtyGeneration == movieGeneration.get()) {
+                firstFrameReady.set(true)
+            }
             return true
         }
     }
@@ -135,7 +151,10 @@ class VideoPlayerBridge(
     }
 
     private fun stopPlayerLocked() {
+        movieGeneration.incrementAndGet()
         completed.set(true)
+        firstFrameReady.set(false)
+        frameDirty.set(false)
         pausedByLifecycle = false
         mediaPlayer?.let { mp ->
             try {
@@ -153,6 +172,8 @@ class VideoPlayerBridge(
     }
 
     private fun releaseSurfaceLocked() {
+        firstFrameReady.set(false)
+        frameDirty.set(false)
         surface?.release()
         surface = null
         surfaceTexture?.release()

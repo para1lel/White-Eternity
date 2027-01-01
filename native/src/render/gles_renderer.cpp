@@ -353,6 +353,8 @@ void GlesRenderer::DestroyResources() {
     prog_sprite_ = prog_dissolve_ = prog_text_ = prog_snow_ = prog_video_oes_ = 0;
     quad_vao_ = quad_vbo_ = snow_instance_vbo_ = white_tex_ = 0;
     scene_fbo_ = scene_tex_ = prev_fbo_ = prev_tex_ = dissolve_fbo_ = dissolve_tex_ = 0;
+    last_present_fbo_ = 0;
+    has_presented_frame_ = false;
     initialized_ = false;
 }
 
@@ -636,10 +638,16 @@ void GlesRenderer::RenderFrame(SceneState& scene, uint32_t external_video_tex_id
         return;
     }
 
+    // Ensure any visible resources deferred during fast-forward skip are decoded before GL upload.
+    scene.MaterializeDeferredResources();
+
     auto& diss = scene.MutableDissolve();
-    if (diss.active && diss.snapshot_pending) {
-        // Snapshot the previous rendered scene FBO into prev_fbo_ before drawing the new scene.
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, scene_fbo_);
+    if (diss.mode >= 4 && diss.snapshot_pending) {
+        // Snapshot the last actually presented frame BEFORE drawing the new scene's prims so
+        // mask-wipe/crossfade dissolves never flash black or pop new UI early.
+        const uint32_t src_fbo =
+            (has_presented_frame_ && last_present_fbo_ != 0) ? last_present_fbo_ : scene_fbo_;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_fbo_);
         glBlitFramebuffer(0, 0, kVirtualWidth, kVirtualHeight, 0, 0, kVirtualWidth, kVirtualHeight,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -649,7 +657,31 @@ void GlesRenderer::RenderFrame(SceneState& scene, uint32_t external_video_tex_id
     DrawSceneCommands(scene, external_video_tex_id, video_st_matrix);
 
     uint32_t present_tex = scene_tex_;
-    if (diss.active) {
+    uint32_t present_fbo = scene_fbo_;
+
+    if (diss.mode == 1 || diss.mode == 2 || diss.mode == 3) {
+        // Solid-color curtain modes (Exe 0x436fc0):
+        //   mode 1 = held solid curtain (alpha 1.0)
+        //   mode 3 = fade-to-color (0.0 -> 1.0)
+        //   mode 2 = fade-out from curtain (1.0 -> 0.0)
+        float curtain_alpha = 1.0F;
+        if (diss.mode == 3) {
+            curtain_alpha = std::clamp(diss.progress, 0.0F, 1.0F);
+        } else if (diss.mode == 2) {
+            curtain_alpha = std::clamp(1.0F - diss.progress, 0.0F, 1.0F);
+        }
+        if (curtain_alpha > 0.001F) {
+            glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
+            glViewport(0, 0, kVirtualWidth, kVirtualHeight);
+            DrawTexturedQuad(prog_sprite_, white_tex_, false, 0.0F, 0.0F,
+                             static_cast<float>(kVirtualWidth), static_cast<float>(kVirtualHeight),
+                             0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F, 0.0F, 1.0F, 1.0F,
+                             static_cast<float>(diss.curtain_color.r) / 255.0F,
+                             static_cast<float>(diss.curtain_color.g) / 255.0F,
+                             static_cast<float>(diss.curtain_color.b) / 255.0F, curtain_alpha,
+                             BlendMode::kNormal);
+        }
+    } else if (diss.mode >= 4) {
         glBindFramebuffer(GL_FRAMEBUFFER, dissolve_fbo_);
         glViewport(0, 0, kVirtualWidth, kVirtualHeight);
         glUseProgram(prog_dissolve_);
@@ -665,7 +697,7 @@ void GlesRenderer::RenderFrame(SceneState& scene, uint32_t external_video_tex_id
         glUniform1i(glGetUniformLocation(prog_dissolve_, "u_curr_tex"), 1);
 
         int has_mask = 0;
-        if (diss.mask_image) {
+        if ((diss.mode == 4 || diss.mode == 5) && diss.mask_image) {
             const uint32_t mtex =
                 GetOrUploadImage("mask:" + diss.params.mask_path_cp932, *diss.mask_image);
             if (mtex != 0) {
@@ -691,8 +723,11 @@ void GlesRenderer::RenderFrame(SceneState& scene, uint32_t external_video_tex_id
         glEnable(GL_BLEND);
         glBindVertexArray(0);
         present_tex = dissolve_tex_;
+        present_fbo = dissolve_fbo_;
     }
 
+    last_present_fbo_ = present_fbo;
+    has_presented_frame_ = true;
     BlitTextureToScreen(present_tex);
     scene.ClearRedrawFlag();
 }

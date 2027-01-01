@@ -95,6 +95,8 @@ class FvpVm {
     [[nodiscard]] const VmStats& Stats() const noexcept { return stats_; }
     [[nodiscard]] bool IsRunning() const noexcept { return running_; }
     [[nodiscard]] bool HasExitRequested() const noexcept { return exit_requested_; }
+    [[nodiscard]] bool IsFastSkipping() const noexcept;
+    [[nodiscard]] bool NeedsImmediateTick() const noexcept;
     [[nodiscard]] int32_t ActiveThreadCount() const noexcept;
     [[nodiscard]] const std::string& LastError() const noexcept { return last_error_; }
     [[nodiscard]] const std::string& ProjectFolder() const noexcept { return proj_folder_; }
@@ -120,6 +122,12 @@ class FvpVm {
 
     struct ArrayStore {
         std::unordered_map<int32_t, RawFvpValue> items;
+    };
+
+    struct TimerState {
+        bool active = false;
+        int32_t elapsed_ms = 0;
+        int32_t duration_ms = 0;
     };
 
     // Syscall ID enum resolved once at construction by name for O(1) dispatch!
@@ -276,9 +284,10 @@ class FvpVm {
     };
 
     void BuildSyscallDispatchTable();
-    bool RunThread(uint32_t tid, int32_t dt_ms, uint32_t max_insns);
+    bool RunThread(uint32_t tid, int32_t dt_ms, uint32_t max_insns, bool fast_skip);
     bool StepInstruction(uint32_t tid, Thread& t);
     void InvokeSyscall(uint32_t tid, Thread& t, uint16_t syscall_id);
+    [[nodiscard]] int32_t ResolveSystemTextSpeedMs() const noexcept;
 
     // Local/array stack helpers
     [[nodiscard]] RawFvpValue& AccessLocal(Thread& t, int8_t idx);
@@ -307,9 +316,13 @@ class FvpVm {
     std::vector<ArrayStore> arrays_;
     std::array<Thread, kMaxThreads> threads_{};
 
-    // Timers (up to 64 timers, ms remaining / elapsed)
-    std::unordered_map<int32_t, int32_t> timers_;
+    // Timers (slots 0..15, exact WhiteEternity_FHD.exe 0x43cf90 / 0x43cec0 / 0x436ec0 layout)
+    std::unordered_map<int32_t, TimerState> timers_;
     bool timers_suspended_ = false;
+    std::array<AudioCategory, 4> audio_slot_categories_{AudioCategory::kBgm, AudioCategory::kBgm,
+                                                        AudioCategory::kBgm, AudioCategory::kVoice};
+    std::array<uint8_t, kMaxTextBuffers> text_skip_masks_{};
+    std::array<bool, kMaxTextBuffers> text_uses_system_speed_{};
 
     // Backlog history ring buffer & save slot staging
     std::unordered_map<int32_t, HistoryEntry> history_;
@@ -329,6 +342,7 @@ class FvpVm {
     bool running_ = false;
     bool exit_requested_ = false;
     bool in_title_menu_ = false;
+    bool ctrl_masked_ = false;
     bool control_pulse_pending_ = false;
     int32_t exit_mode_ = 0;
     VmStats stats_{};

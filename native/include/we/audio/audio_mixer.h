@@ -19,7 +19,7 @@ class AudioMixer final : public IAudioBackend {
     static constexpr int32_t kChannels = OpusMemoryStream::kChannels;
     static constexpr int32_t kMaxAudioSlots = 16;
     static constexpr int32_t kMaxSoundSlots = 64;
-    static constexpr int32_t kNumCategories = 5;
+    static constexpr int32_t kNumCategories = 10;
 
     explicit AudioMixer(const LayeredVfs* vfs) noexcept;
     ~AudioMixer() override = default;
@@ -50,7 +50,10 @@ class AudioMixer final : public IAudioBackend {
     void MixFrames(float* out_stereo, int32_t num_frames, bool non_blocking = false) noexcept;
 
     [[nodiscard]] bool HasActivePlayback() const noexcept;
+    [[nodiscard]] bool IsCategoryPlaying(AudioCategory category) const noexcept;
     [[nodiscard]] int32_t SoundState(int32_t slot) const noexcept;
+    [[nodiscard]] uint64_t VoiceLoadSuccessCount() const noexcept;
+    [[nodiscard]] uint64_t VoiceLoadMissCount() const noexcept;
 
    private:
     struct ChannelSlot {
@@ -78,10 +81,11 @@ class AudioMixer final : public IAudioBackend {
     const LayeredVfs* vfs_ = nullptr;
     std::array<ChannelSlot, kMaxAudioSlots> audio_slots_{};
     std::array<ChannelSlot, kMaxSoundSlots> sound_slots_{};
-    std::array<float, kNumCategories> category_vol_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, kNumCategories> category_vol_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                                                    1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     float master_vol_ = 1.0f;
-    bool audio_silent_ = false;
-    bool sound_silent_ = false;
+    uint64_t voice_load_ok_count_ = 0;
+    uint64_t voice_load_miss_count_ = 0;
     std::array<float, 1024> scratch_stereo_{};
 };
 

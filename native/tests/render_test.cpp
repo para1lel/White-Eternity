@@ -251,7 +251,7 @@ TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
     tr.TextOutSize(0, 2, 1);
     tr.TextShadowDist(0, 2);
     tr.TextColor(0, 0, 1, 1);
-    tr.TextSpeed(0, 20);  // 20 chars/sec
+    tr.TextSpeed(0, 50);  // 50 ms/char (20 chars/sec)
     tr.TextSuspendChr(0, "。、」");
 
     tr.TextPrint(0, "星辰[ｒｕｎｅ|能力]汗~第二行。");
@@ -261,6 +261,8 @@ TEST(TextRendererTest, LxgwWenKaiRichTextRubyKinsokuGaijiAndTypewriter) {
     const TextBuffer* tb = tr.GetBuffer(0);
     ASSERT_NE(tb, nullptr);
     ASSERT_FALSE(tb->layout.empty());
+    // Immediately reveals >= 1 glyph on the frame TextPrint is called (zero blank-box flash!)
+    EXPECT_GE(tb->revealed_progress, 1.0F);
 
     // Check ruby positioned above base & newline advances Y & gaiji flagged
     bool found_ruby = false;
@@ -424,7 +426,7 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_FALSE(scene.MotionMoveTest(11));
     EXPECT_FALSE(scene.HasActiveAnimations());
 
-    // Dissolve lifecycle
+    // Dissolve lifecycle: mode 6 crossfade + mode 3 -> mode 1 held curtain -> mode 2 fade-out!
     DissolveParams dp;
     dp.duration_ms = 400;
     scene.DissolveStart(dp);
@@ -434,7 +436,31 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_NEAR(scene.Dissolve().progress, 0.5F, 0.01F);
     scene.TickAnimations(250);
     EXPECT_FALSE(scene.IsDissolveActive());
+    EXPECT_EQ(scene.Dissolve().mode, 0);
     EXPECT_FALSE(scene.HasActiveAnimations());
+
+    // Mode 3 (fade to color curtain) -> holds at mode 1 (solid curtain, non-blocking!) -> mode 2!
+    scene.ColorSet(1, ColorRgba{0, 0, 0, 255});
+    DissolveParams dp_curtain;
+    dp_curtain.type = 3;
+    dp_curtain.duration_ms = 300;
+    dp_curtain.p3 = 1;
+    scene.DissolveStart(dp_curtain);
+    EXPECT_EQ(scene.Dissolve().mode, 3);
+    EXPECT_TRUE(scene.IsDissolveActive());
+    scene.TickAnimations(300);
+    EXPECT_EQ(scene.Dissolve().mode, 1);     // Held solid curtain at alpha 1.0!
+    EXPECT_FALSE(scene.IsDissolveActive());  // mode 1 does NOT block DissolveWait!
+    EXPECT_FALSE(scene.HasActiveAnimations());
+    DissolveParams dp_open;
+    dp_open.type = 2;
+    dp_open.duration_ms = 300;
+    scene.DissolveStart(dp_open);
+    EXPECT_EQ(scene.Dissolve().mode, 2);
+    EXPECT_TRUE(scene.IsDissolveActive());
+    scene.TickAnimations(300);
+    EXPECT_EQ(scene.Dissolve().mode, 0);
+    EXPECT_FALSE(scene.IsDissolveActive());
 
     // Snow particle lifecycle (matching HCB Snow(18): p3=graph_slot=1572, p4=flake_w=22, p10=75)
     SnowParams sp;
@@ -608,6 +634,8 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
         ASSERT_NE(scene.GetGraphSlot(1500)->image, nullptr);
         const uint32_t body_w = scene.GetGraphSlot(1500)->image->width;
         const uint32_t body_h = scene.GetGraphSlot(1500)->image->height;
+        const uint16_t body_ox = scene.GetGraphSlot(1500)->image->offset_x;
+        const uint16_t body_oy = scene.GetGraphSlot(1500)->image->offset_y;
 
         scene.PartsLoad(7, expr_key);
         scene.PartsAssign(7, 1500);
@@ -659,6 +687,26 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
         ASSERT_NE(scene.GetGraphSlot(1500), nullptr);
         EXPECT_EQ(scene.GetGraphSlot(1500)->image->width, body_w);
         EXPECT_EQ(scene.BuildDrawList().size(), 1U);
+        // Fast-forward SetDeferImageDecode(true) skips throwaway CG/sprite decodes until
+        // MaterializeDeferredResources() / SetDeferImageDecode(false) decodes ONLY visible slots!
+        scene.ImageCache().Clear();
+        scene.SetDeferImageDecode(true);
+        scene.GraphLoad(1600, body_key);  // Unused throwaway slot
+        scene.GraphLoad(1601, body_key);  // Visible slot
+        scene.PrimSetNull(0);
+        scene.PrimSetSprt(72, 1601, 0, 0);
+        scene.PrimGroupIn(72, 0);
+        EXPECT_EQ(scene.GetGraphSlot(1600)->image, nullptr);
+        EXPECT_EQ(scene.GetGraphSlot(1601)->image, nullptr);
+        EXPECT_EQ(scene.ImageCache().EntryCount(), 0U);
+        // PrimHit still works via O(1) VFS metadata without decoding!
+        EXPECT_TRUE(scene.PrimHit(72, false, body_ox + 50, body_oy + 50));
+        EXPECT_EQ(scene.ImageCache().EntryCount(), 0U);
+        // Turning off defer materializes ONLY visible slot 1601 (1600 stays undecoded!)
+        scene.SetDeferImageDecode(false);
+        EXPECT_EQ(scene.GetGraphSlot(1600)->image, nullptr);
+        ASSERT_NE(scene.GetGraphSlot(1601)->image, nullptr);
+        EXPECT_EQ(scene.GetGraphSlot(1601)->image->width, body_w);
         scene.SetVfs(nullptr);
     } else {
         scene.PartsAssign(7, 1500);

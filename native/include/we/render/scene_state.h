@@ -133,9 +133,16 @@ struct SnowLayerState {
 };
 
 struct DissolveState {
-    bool active = false;
+    // Verified WhiteEternity_FHD.exe 0x43a010 / 0x436fc0 / 0x437520:
+    // 0 = off, 1 = held solid color curtain (alpha 1.0, does NOT block DissolveWait),
+    // 2 = fade-out from held curtain (1.0 -> 0.0 -> 0),
+    // 3 = fade-to-color curtain (0.0 -> 1.0 -> holds at mode 1!),
+    // 4 = hard mask wipe, 5 = soft-feathered mask wipe, 6 = crossfade (no mask).
+    int32_t mode = 0;
+    bool active = false;  // true iff mode >= 2
     bool snapshot_pending = false;
     DissolveParams params{};
+    ColorRgba curtain_color{.r = 0, .g = 0, .b = 0, .a = 255};
     int32_t elapsed_ms = 0;
     float progress = 0.0F;  // 0.0 -> 1.0
     float feather = 0.15F;
@@ -202,6 +209,12 @@ class SceneState final : public IRenderBackend {
     void SetThumbnailCallback(ThumbnailCallback cb) { thumbnail_cb_ = std::move(cb); }
     void SetVideoFrameActive(bool active) noexcept;
     void TrimMemory(size_t target_bytes) noexcept { image_cache_.TrimToBytes(target_bytes); }
+
+    // Fast-forward turbo optimization: defer WebP/Zstd/FreeType decoding for skipped throwaway
+    // scenes, then materialize ONLY the final visible primitives right before GPU presentation.
+    void SetDeferImageDecode(bool defer);
+    [[nodiscard]] bool IsImageDecodeDeferred() const noexcept { return defer_decode_; }
+    void MaterializeDeferredResources();
 
     [[nodiscard]] bool NeedsRedraw() const noexcept { return dirty_ || HasActiveAnimations(); }
     void ClearRedrawFlag() noexcept { dirty_ = false; }
@@ -295,7 +308,7 @@ class SceneState final : public IRenderBackend {
     void MotionPause(int32_t prim_id, bool pause) override;
 
     void DissolveStart(const DissolveParams& params) override;
-    [[nodiscard]] bool IsDissolveActive() const override { return dissolve_.active; }
+    [[nodiscard]] bool IsDissolveActive() const override { return dissolve_.mode >= 2; }
     void DissolveFinish() override;
 
     void SnowConfigure(const SnowParams& params) override;
@@ -365,6 +378,7 @@ class SceneState final : public IRenderBackend {
 
     bool dirty_ = true;
     bool video_active_ = false;
+    bool defer_decode_ = false;
     int32_t cursor_id_ = 0;
     bool cursor_visible_ = true;
 
@@ -387,6 +401,7 @@ class SceneState final : public IRenderBackend {
     static bool StepChannel(MotionChannel& ch, int32_t dt_ms, bool is_alpha, float& out_a,
                             float& out_b);
     void InitSnowParticles(SnowLayerState& layer);
+    void MaterializeSubtree(int32_t prim_id, int depth);
 };
 
 }  // namespace we

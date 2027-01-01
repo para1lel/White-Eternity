@@ -355,10 +355,12 @@ void SceneState::TickAnimations(int32_t dt_ms) {
         any_changed = true;
     }
 
-    // 4. Dissolve transition
-    if (dissolve_.active) {
-        if (dt_ms < 0 || dissolve_.params.duration_ms <= 0) {
+    // 4. Dissolve transition (Exe 0x436fc0: mode 3 holds at mode 1; modes 2/4/5/6 end at mode 0)
+    if (dissolve_.mode >= 2) {
+        if (dt_ms < 0 || dissolve_.params.duration_ms <= 0 ||
+            dissolve_.elapsed_ms + dt_ms >= dissolve_.params.duration_ms) {
             dissolve_.progress = 1.0F;
+            dissolve_.mode = (dissolve_.mode == 3) ? 1 : 0;
             dissolve_.active = false;
             dissolve_.snapshot_pending = false;
             dissolve_.mask_image.reset();
@@ -367,10 +369,6 @@ void SceneState::TickAnimations(int32_t dt_ms) {
             dissolve_.progress = std::clamp(static_cast<float>(dissolve_.elapsed_ms) /
                                                 static_cast<float>(dissolve_.params.duration_ms),
                                             0.0F, 1.0F);
-            if (dissolve_.elapsed_ms >= dissolve_.params.duration_ms) {
-                dissolve_.active = false;
-                dissolve_.mask_image.reset();
-            }
         }
         any_changed = true;
     }
@@ -431,7 +429,7 @@ void SceneState::TickAnimations(int32_t dt_ms) {
 }
 
 bool SceneState::HasActiveAnimations() const {
-    if (video_active_ || dissolve_.active || (camera_.motion_active && !camera_.motion_paused)) {
+    if (video_active_ || dissolve_.mode >= 2 || (camera_.motion_active && !camera_.motion_paused)) {
         return true;
     }
     if (text_.HasActiveReveals()) {
@@ -466,6 +464,84 @@ void SceneState::ColorSet(int32_t color_id, ColorRgba color) {
     dirty_ = true;
 }
 
+void SceneState::SetDeferImageDecode(bool defer) {
+    if (defer_decode_ == defer) {
+        return;
+    }
+    defer_decode_ = defer;
+    text_.SetDeferLayout(defer);
+    if (!defer_decode_) {
+        MaterializeDeferredResources();
+    }
+}
+
+void SceneState::MaterializeSubtree(int32_t prim_id, int depth) {
+    if (depth >= kMaxHierarchyDepth || !ValidPrim(prim_id) || vfs_ == nullptr) {
+        return;
+    }
+    const auto& p = prims_[static_cast<size_t>(prim_id)];
+    if (p.kind == PrimKind::kNull || !p.visible) {
+        return;
+    }
+    if (p.kind == PrimKind::kSprite && p.slot_id >= 0) {
+        if (auto it = graphs_.find(p.slot_id);
+            it != graphs_.end() && !it->second.image && !it->second.canonical_key.empty()) {
+            it->second.image = image_cache_.GetOrDecode(*vfs_, it->second.canonical_key, 0);
+        }
+        for (auto& [pslot_id, ps] : parts_) {
+            if (ps.target_graph_slot == p.slot_id && !ps.canonical_key.empty()) {
+                if (!ps.current_image) {
+                    ps.current_image = image_cache_.GetOrDecode(
+                        *vfs_, ps.canonical_key, static_cast<uint16_t>(ps.current_frame));
+                }
+                if (ps.motion_active && !ps.prev_image) {
+                    ps.prev_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
+                                                             static_cast<uint16_t>(ps.prev_frame));
+                }
+            }
+        }
+    } else if (p.kind == PrimKind::kParts) {
+        if (auto it = parts_.find(p.slot_id);
+            it != parts_.end() && !it->second.canonical_key.empty()) {
+            if (!it->second.current_image) {
+                it->second.current_image =
+                    image_cache_.GetOrDecode(*vfs_, it->second.canonical_key,
+                                             static_cast<uint16_t>(it->second.current_frame));
+            }
+            if (it->second.motion_active && !it->second.prev_image) {
+                it->second.prev_image = image_cache_.GetOrDecode(
+                    *vfs_, it->second.canonical_key, static_cast<uint16_t>(it->second.prev_frame));
+            }
+        }
+    } else if (p.kind == PrimKind::kSnow) {
+        const uint32_t sidx = (p.slot_id >= 0 && std::cmp_less(p.slot_id, kMaxSnowLayers))
+                                  ? static_cast<uint32_t>(p.slot_id)
+                                  : 0U;
+        const auto& layer = snow_[sidx];
+        const int32_t gslot = (layer.params.p3 > 0) ? layer.params.p3 : layer.params.graph_slot;
+        if (auto it = graphs_.find(gslot);
+            it != graphs_.end() && !it->second.image && !it->second.canonical_key.empty()) {
+            it->second.image = image_cache_.GetOrDecode(*vfs_, it->second.canonical_key, 0);
+        }
+    }
+    for (int32_t child_id : p.children) {
+        MaterializeSubtree(child_id, depth + 1);
+    }
+}
+
+void SceneState::MaterializeDeferredResources() {
+    if (vfs_ == nullptr) {
+        return;
+    }
+    for (int32_t child_id : prims_[0].children) {
+        MaterializeSubtree(child_id, 0);
+    }
+    if ((dissolve_.mode == 4 || dissolve_.mode == 5) && !dissolve_.mask_image &&
+        !dissolve_.params.mask_path_cp932.empty()) {
+        dissolve_.mask_image = image_cache_.GetOrDecode(*vfs_, dissolve_.params.mask_path_cp932, 0);
+    }
+}
+
 void SceneState::GraphLoad(int32_t slot, std::string_view raw_cp932_path) {
     if (raw_cp932_path.empty()) {
         graphs_.erase(slot);
@@ -477,7 +553,11 @@ void SceneState::GraphLoad(int32_t slot, std::string_view raw_cp932_path) {
     gs.r = 100;
     gs.g = 100;
     gs.b = 100;
-    gs.image = (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    if (defer_decode_) {
+        gs.image.reset();
+    } else {
+        gs.image = (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    }
     dirty_ = true;
 }
 
@@ -505,8 +585,12 @@ void SceneState::PartsLoad(int32_t slot, std::string_view raw_cp932_path) {
     ps.motion_active = false;
     ps.motion_paused = false;
     ps.prev_image.reset();
-    ps.current_image =
-        (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    if (defer_decode_) {
+        ps.current_image.reset();
+    } else {
+        ps.current_image =
+            (vfs_ != nullptr) ? image_cache_.GetOrDecode(*vfs_, raw_cp932_path, 0) : nullptr;
+    }
     dirty_ = true;
 }
 
@@ -528,7 +612,9 @@ void SceneState::PartsSelect(int32_t parts_slot, int32_t frame_idx) {
     ps.current_frame = std::max(0, frame_idx);
     ps.motion_active = false;
     ps.prev_image.reset();
-    if (vfs_ != nullptr && !ps.canonical_key.empty()) {
+    if (defer_decode_) {
+        ps.current_image.reset();
+    } else if (vfs_ != nullptr && !ps.canonical_key.empty()) {
         ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
                                                     static_cast<uint16_t>(ps.current_frame));
     }
@@ -552,7 +638,9 @@ void SceneState::PartsMotion(int32_t parts_slot, int32_t frame_idx, int32_t fade
     ps.prev_frame = ps.current_frame;
     ps.prev_image = ps.current_image;
     ps.current_frame = std::max(0, frame_idx);
-    if (vfs_ != nullptr && !ps.canonical_key.empty()) {
+    if (defer_decode_) {
+        ps.current_image.reset();
+    } else if (vfs_ != nullptr && !ps.canonical_key.empty()) {
         ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
                                                     static_cast<uint16_t>(ps.current_frame));
     }
@@ -864,17 +952,34 @@ bool SceneState::HitTestSubtree(int32_t prim_id, bool ignore_self_draw, float pa
                 w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(kVirtualWidth);
                 h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(kVirtualHeight);
             } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
+                uint32_t gw = 0;
+                uint32_t gh = 0;
+                uint16_t gox = 0;
+                uint16_t goy = 0;
                 if (gs->image && !gs->image->Empty()) {
-                    const auto img_ox = static_cast<float>(gs->image->offset_x);
-                    const auto img_oy = static_cast<float>(gs->image->offset_y);
+                    gw = gs->image->width;
+                    gh = gs->image->height;
+                    gox = gs->image->offset_x;
+                    goy = gs->image->offset_y;
+                } else if (vfs_ != nullptr && !gs->canonical_key.empty()) {
+                    if (auto meta = vfs_->Open(gs->canonical_key)) {
+                        gw = meta->entry.width;
+                        gh = meta->entry.height;
+                        gox = meta->entry.offset_x;
+                        goy = meta->entry.offset_y;
+                    }
+                }
+                if (gw > 0U && gh > 0U) {
+                    const auto img_ox = static_cast<float>(gox);
+                    const auto img_oy = static_cast<float>(goy);
                     base_x += img_ox;
                     base_y += img_oy;
                     if (p.z > 0 || p.ox != 0 || p.oy != 0) {
                         ox -= img_ox;
                         oy -= img_oy;
                     }
-                    w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(gs->image->width);
-                    h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(gs->image->height);
+                    w = p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(gw);
+                    h = p.h > 0 ? static_cast<float>(p.h) : static_cast<float>(gh);
                 }
             }
         } else if (p.kind == PrimKind::kParts) {
@@ -1211,24 +1316,73 @@ void SceneState::DissolveStart(const DissolveParams& params) {
     dissolve_.params = params;
     dissolve_.elapsed_ms = 0;
     dissolve_.progress = 0.0F;
-    dissolve_.feather =
-        (params.p3 > 0) ? std::clamp(static_cast<float>(params.p3) / 255.0F, 0.02F, 0.5F) : 0.15F;
     dissolve_.mask_image.reset();
-    if (vfs_ != nullptr && !params.mask_path_cp932.empty()) {
-        dissolve_.mask_image = image_cache_.GetOrDecode(*vfs_, params.mask_path_cp932, 0);
+    dissolve_.snapshot_pending = false;
+
+    // Resolve exe mode:
+    //   mode 3: Fade-TO-Color Curtain (p3 = color_id) -> holds at mode 1 on finish!
+    //   mode 2: Fade-OUT FROM Held Curtain -> ends at mode 0 on finish!
+    //   mode 4/5: Rule-mask wipe (4=hard, 5=soft-feathered); mode 6: crossfade.
+    //   Legacy synthetic callers with type == 0 map to mode 5 (if mask) or mode 6 (crossfade).
+    int32_t mode = params.type;
+    if (mode == 0) {
+        mode = params.mask_path_cp932.empty() ? 6 : 5;
     }
-    if (params.duration_ms > 0) {
-        dissolve_.active = true;
-        dissolve_.snapshot_pending = true;
+
+    if (mode == 3) {
+        auto it = palette_.find(params.p3);
+        dissolve_.curtain_color =
+            (it != palette_.end()) ? it->second : ColorRgba{.r = 0, .g = 0, .b = 0, .a = 255};
+        if (params.duration_ms > 0 && !defer_decode_) {
+            dissolve_.mode = 3;
+            dissolve_.active = true;
+        } else {
+            // Instant fade-to-color lands directly in held solid curtain (mode 1)!
+            dissolve_.mode = 1;
+            dissolve_.active = false;
+            dissolve_.progress = 1.0F;
+        }
+    } else if (mode == 2) {
+        if (params.duration_ms > 0 && !defer_decode_) {
+            dissolve_.mode = 2;
+            dissolve_.active = true;
+        } else {
+            dissolve_.mode = 0;
+            dissolve_.active = false;
+            dissolve_.progress = 1.0F;
+        }
+    } else if (mode == 4 || mode == 5 || mode == 6) {
+        if (mode == 4 || mode == 5) {
+            if (!defer_decode_ && vfs_ != nullptr && !params.mask_path_cp932.empty()) {
+                dissolve_.mask_image = image_cache_.GetOrDecode(*vfs_, params.mask_path_cp932, 0);
+            }
+            if (!dissolve_.mask_image) {
+                mode = 6;
+            }
+        }
+        dissolve_.feather = (mode == 4) ? 0.02F : 0.15F;
+        if (params.type == 0 && params.p3 > 0) {
+            dissolve_.feather = std::clamp(static_cast<float>(params.p3) / 255.0F, 0.02F, 0.5F);
+        }
+        if (params.duration_ms > 0 && !defer_decode_) {
+            dissolve_.mode = mode;
+            dissolve_.active = true;
+            dissolve_.snapshot_pending = true;
+        } else {
+            dissolve_.mode = 0;
+            dissolve_.active = false;
+            dissolve_.progress = 1.0F;
+        }
     } else {
+        dissolve_.mode = 0;
         dissolve_.active = false;
-        dissolve_.snapshot_pending = false;
         dissolve_.progress = 1.0F;
     }
     dirty_ = true;
 }
 
 void SceneState::DissolveFinish() {
+    dissolve_.mode = (dissolve_.mode == 3) ? 1 : 0;
     dissolve_.active = false;
     dissolve_.snapshot_pending = false;
     dissolve_.progress = 1.0F;
@@ -1709,6 +1863,7 @@ std::vector<RenderCommand> SceneState::BuildDrawList() const {
 }
 
 SaveThumbnail SceneState::CaptureThumbnail(uint32_t w, uint32_t h) {
+    MaterializeDeferredResources();
     if (thumbnail_cb_) {
         auto gpu_thumb = thumbnail_cb_(w, h);
         if (gpu_thumb.width == w && gpu_thumb.height == h && !gpu_thumb.rgba.empty()) {

@@ -2,6 +2,8 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -159,6 +161,151 @@ TEST(EngineIntegrationTest, FullStackBootWithRealHcbPaksAndLxgwFont) {
 
     engine.Shutdown();
     std::filesystem::remove_all(tmp_saves, ec);
+}
+
+TEST(EngineIntegrationTest, FastForwardTurboLoopAndRealVoicePlaybackBaseAndFd) {
+    const auto root = FindRepoRoot();
+    ASSERT_FALSE(root.empty());
+
+    const auto base_hcb = root / "build_assets/patch/WhiteEternity.hcb";
+    const auto base_voice_pak = root / "build_assets/audio/audio_voice.pak";
+    const auto base_bgm_pak = root / "build_assets/audio/audio_bgm.pak";
+    const auto base_se_pak = root / "build_assets/audio/audio_se.pak";
+    const auto fd_hcb = root / "build_assets_fd/patch/AstralAirFinale.hcb";
+    const auto fd_voice_pak = root / "build_assets_fd/audio/audio_voice.pak";
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(base_hcb, ec) ||
+        !std::filesystem::is_regular_file(base_voice_pak, ec)) {
+        GTEST_SKIP() << "build_assets not present; skipping voice & turbo integration test";
+    }
+
+    auto compute_rms = [](const std::vector<float>& pcm) -> double {
+        double sum = 0.0;
+        for (float s : pcm) {
+            sum += static_cast<double>(s) * static_cast<double>(s);
+        }
+        return pcm.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(pcm.size()));
+    };
+
+    // 1. Base HCB: verify fast-forward turbo burst executes multiple VM frames in a single Tick()
+    //    when in-game SKIP mode (G[volatile + 17] == 1) is active, and stops immediately when off.
+    {
+        std::vector<uint8_t> hcb_bytes;
+        ASSERT_TRUE(ReadFileBytes(base_hcb, hcb_bytes));
+        const auto tmp_saves = std::filesystem::temp_directory_path() / "we_turbo_voice_base_saves";
+        std::filesystem::remove_all(tmp_saves, ec);
+
+        we::EngineConfig cfg;
+        cfg.saves_dir = tmp_saves.string();
+        we::Engine engine(std::move(cfg));
+        auto vpak = MountPak(base_voice_pak);
+        ASSERT_NE(vpak, nullptr);
+        engine.MountArchive(2, vpak);
+        if (auto bpak = MountPak(base_bgm_pak)) {
+            engine.MountArchive(2, bpak);
+        }
+        if (auto spak = MountPak(base_se_pak)) {
+            engine.MountArchive(2, spak);
+        }
+        ASSERT_EQ(engine.InitializeFromBuffers(we::EngineBootBuffers{
+                      .hcb_bytes = hcb_bytes,
+                      .snow_sjis_to_chs_json = {},
+                      .l10n_strings_json = {},
+                      .font_ttf_bytes = {},
+                  }),
+                  we::StatusCode::kOk);
+        ASSERT_NE(engine.Vm(), nullptr);
+
+        // Boot 30 frames (before title menu settles, or hold kCtrl with title menu exited).
+        for (int f = 0; f < 20; ++f) {
+            engine.Input().BeginFrame(static_cast<int64_t>(f) * 16);
+            (void)engine.Tick(16.0);
+            engine.Input().EndFrame();
+        }
+
+        // Normal single tick executes exactly 1 VM frame when not skipping.
+        const uint64_t before_normal = engine.Vm()->Stats().frames_stepped;
+        engine.Input().BeginFrame(400);
+        (void)engine.Tick(16.0);
+        engine.Input().EndFrame();
+        EXPECT_EQ(engine.Vm()->Stats().frames_stepped - before_normal, 1U);
+
+        // Verify real Base voice playback through AudioMixer produces non-zero PCM RMS even after
+        // AudioSilentOn(true) (regression #134).
+        engine.Audio().AudioType(3, we::AudioCategory::kVoice);
+        engine.Audio().AudioVol(3, 100, 0);
+        engine.Audio().AudioLoad(3, "voice/051513160");
+        engine.Audio().AudioPlay(3, false);
+        engine.Audio().AudioSilentOn(true);
+        EXPECT_EQ(engine.Audio().AudioState(3), 1);
+        EXPECT_GE(engine.Audio().VoiceLoadSuccessCount(), 1U);
+        EXPECT_EQ(engine.Audio().VoiceLoadMissCount(), 0U);
+        engine.Audio().SoundTypeVol(we::AudioCategory::kBgm, 0);
+        std::vector<float> pcm(24000 * 2, 0.0f);
+        engine.Audio().MixFrames(pcm.data(), 4800);
+        engine.Audio().MixFrames(pcm.data(), 24000);
+        EXPECT_GT(compute_rms(pcm), 0.01);
+
+        // Enable kCtrl skip hold while outside title menu -> turbo loop steps multiple VM frames
+        // per single Engine::Tick() within budget.
+        engine.Input().SetHold(we::InputBit::kCtrl, true);
+        engine.Input().BeginFrame(500);
+        if (engine.Vm()->IsFastSkipping()) {
+            const uint64_t before_turbo = engine.Vm()->Stats().frames_stepped;
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)engine.Tick(16.0);
+            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count();
+            EXPECT_GT(engine.Vm()->Stats().frames_stepped - before_turbo, 1U);
+            EXPECT_LT(dt_ms, 50);
+        }
+        engine.Input().SetHold(we::InputBit::kCtrl, false);
+        engine.Input().EndFrame();
+
+        engine.Shutdown();
+        std::filesystem::remove_all(tmp_saves, ec);
+    }
+
+    // 2. FD HCB + FD audio_voice.pak: verify FD voice loads & mixes non-zero PCM RMS too.
+    if (std::filesystem::is_regular_file(fd_hcb, ec) &&
+        std::filesystem::is_regular_file(fd_voice_pak, ec)) {
+        std::vector<uint8_t> hcb_bytes;
+        ASSERT_TRUE(ReadFileBytes(fd_hcb, hcb_bytes));
+        const auto tmp_saves = std::filesystem::temp_directory_path() / "we_turbo_voice_fd_saves";
+        std::filesystem::remove_all(tmp_saves, ec);
+
+        we::EngineConfig cfg;
+        cfg.saves_dir = tmp_saves.string();
+        we::Engine engine(std::move(cfg));
+        auto vpak = MountPak(fd_voice_pak);
+        ASSERT_NE(vpak, nullptr);
+        engine.MountArchive(2, vpak);
+        ASSERT_EQ(engine.InitializeFromBuffers(we::EngineBootBuffers{
+                      .hcb_bytes = hcb_bytes,
+                      .snow_sjis_to_chs_json = {},
+                      .l10n_strings_json = {},
+                      .font_ttf_bytes = {},
+                  }),
+                  we::StatusCode::kOk);
+
+        engine.Audio().AudioType(3, we::AudioCategory::kVoice);
+        engine.Audio().AudioVol(3, 100, 0);
+        engine.Audio().AudioLoad(3, "voice/030303170");
+        engine.Audio().AudioPlay(3, false);
+        engine.Audio().AudioSilentOn(true);
+        EXPECT_EQ(engine.Audio().AudioState(3), 1);
+        EXPECT_GE(engine.Audio().VoiceLoadSuccessCount(), 1U);
+        EXPECT_EQ(engine.Audio().VoiceLoadMissCount(), 0U);
+        std::vector<float> pcm(24000 * 2, 0.0f);
+        engine.Audio().MixFrames(pcm.data(), 4800);
+        engine.Audio().MixFrames(pcm.data(), 24000);
+        EXPECT_GT(compute_rms(pcm), 0.01);
+
+        engine.Shutdown();
+        std::filesystem::remove_all(tmp_saves, ec);
+    }
 }
 
 }  // namespace

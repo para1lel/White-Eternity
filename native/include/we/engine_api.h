@@ -71,6 +71,7 @@ class Engine {
     [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
     [[nodiscard]] bool IsGameLoaded() const noexcept { return vm_ != nullptr; }
     [[nodiscard]] bool HasExitRequested() const noexcept;
+    [[nodiscard]] bool NeedsImmediateTick() const noexcept;
 
     [[nodiscard]] LayeredVfs& Vfs() noexcept { return vfs_; }
     [[nodiscard]] const LayeredVfs& Vfs() const noexcept { return vfs_; }
