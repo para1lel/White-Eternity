@@ -419,14 +419,17 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_FALSE(scene.IsDissolveActive());
     EXPECT_FALSE(scene.HasActiveAnimations());
 
-    // Snow particle lifecycle
+    // Snow particle lifecycle (matching HCB Snow(18): p3=graph_slot=1572, p4=flake_w=22, p10=75)
     SnowParams sp;
     sp.snow_id = 0;
     sp.count = 40;
-    sp.p4 = 120;
+    sp.p3 = 1572;
+    sp.p4 = 22;
+    sp.p10 = 75;
     scene.SnowConfigure(sp);
     scene.SnowStart(0, 100);
     EXPECT_TRUE(scene.HasActiveAnimations());
+    EXPECT_LE(scene.SnowLayer(0).particles[0].size, 64.0F);
     const float y0 = scene.SnowLayer(0).particles[0].y;
     scene.TickAnimations(100);
     EXPECT_NE(scene.SnowLayer(0).particles[0].y, y0);

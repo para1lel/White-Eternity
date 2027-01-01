@@ -931,12 +931,17 @@ void SceneState::DissolveFinish() {
 }
 
 void SceneState::InitSnowParticles(SnowLayerState& layer) {
-    const int32_t count = std::clamp(layer.params.count > 0 ? layer.params.count : 80, 1, 512);
+    const int32_t default_count = (layer.params.snow_id == 0) ? 55 : 90;
+    const int32_t count =
+        std::clamp(layer.params.count > 0 ? layer.params.count : default_count, 1, 256);
     layer.particles.resize(static_cast<size_t>(count));
     uint32_t seed = 0x5EED1234U ^ static_cast<uint32_t>(layer.params.snow_id * 977 + count * 31);
-    const float base_speed = layer.params.p4 > 0 ? static_cast<float>(layer.params.p4) : 110.0F;
-    const auto wind_x = static_cast<float>(layer.params.p5);
-    const float base_size = layer.params.p3 > 0 ? static_cast<float>(layer.params.p3) : 18.0F;
+    const float raw_size = (layer.params.p4 > 0 && layer.params.p4 <= 128)
+                               ? static_cast<float>(layer.params.p4)
+                               : 22.0F;
+    const float base_size = std::clamp(raw_size, 8.0F, 64.0F);
+    const float base_speed = (layer.params.p10 > 0) ? static_cast<float>(layer.params.p10) : 85.0F;
+    const auto wind_x = static_cast<float>(layer.params.p11);
 
     for (auto& pt : layer.particles) {
         pt.x = RandUnit(seed) * static_cast<float>(kVirtualWidth);
@@ -1192,8 +1197,14 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                 out.push_back(std::move(cmd));
             } else if (const GraphSlot* gs = GetGraphSlot(p.slot_id)) {
                 if (gs->image && !gs->image->Empty()) {
-                    cmd.x += static_cast<float>(gs->image->offset_x);
-                    cmd.y += static_cast<float>(gs->image->offset_y);
+                    const auto img_ox = static_cast<float>(gs->image->offset_x);
+                    const auto img_oy = static_cast<float>(gs->image->offset_y);
+                    cmd.x += img_ox;
+                    cmd.y += img_oy;
+                    if (p.ox != 0 || p.oy != 0) {
+                        cmd.ox -= img_ox;
+                        cmd.oy -= img_oy;
+                    }
                     cmd.w =
                         p.w > 0 ? static_cast<float>(p.w) : static_cast<float>(gs->image->width);
                     cmd.h =
@@ -1209,8 +1220,14 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
         } else if (p.kind == PrimKind::kParts) {
             if (const PartsSlot* ps = GetPartsSlot(p.slot_id)) {
                 if (ps->current_image && !ps->current_image->Empty()) {
-                    cmd.x += static_cast<float>(ps->current_image->offset_x);
-                    cmd.y += static_cast<float>(ps->current_image->offset_y);
+                    const auto img_ox = static_cast<float>(ps->current_image->offset_x);
+                    const auto img_oy = static_cast<float>(ps->current_image->offset_y);
+                    cmd.x += img_ox;
+                    cmd.y += img_oy;
+                    if (p.ox != 0 || p.oy != 0) {
+                        cmd.ox -= img_ox;
+                        cmd.oy -= img_oy;
+                    }
                     cmd.w = p.w > 0 ? static_cast<float>(p.w)
                                     : static_cast<float>(ps->current_image->width);
                     cmd.h = p.h > 0 ? static_cast<float>(p.h)

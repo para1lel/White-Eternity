@@ -578,7 +578,8 @@ void GlesRenderer::DrawSceneCommands(SceneState& scene, uint32_t external_video_
                     : 0U;
             const auto& layer = scene.SnowLayer(sidx);
             uint32_t flake_tex = white_tex_;
-            if (const GraphSlot* gs = scene.GetGraphSlot(layer.params.graph_slot)) {
+            const int32_t gslot = (layer.params.p3 > 0) ? layer.params.p3 : layer.params.graph_slot;
+            if (const GraphSlot* gs = scene.GetGraphSlot(gslot)) {
                 if (gs->image) {
                     flake_tex = GetOrUploadImage(gs->canonical_key + "#0", *gs->image);
                 }
