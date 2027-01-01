@@ -8,6 +8,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(WE_BUILD_TESTS "Build host GoogleTest unit tests" OFF)
 
+add_subdirectory(third_party)
+
 add_library(we_core STATIC
     src/wepk.cpp
     src/vfs.cpp
@@ -16,6 +18,15 @@ add_library(we_core STATIC
 
 target_include_directories(we_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(we_core PUBLIC
+    we::xxhash
+    we::nlohmann_json
+    we::webpdecoder
+    we::freetype
+    we::opusfile
+    we::zstd
 )
 
 target_compile_options(we_core PRIVATE
@@ -74,7 +85,14 @@ if(WE_BUILD_TESTS AND NOT ANDROID)
         -Wextra
         -Wpedantic
     )
+endif()
 
+# Optional per-subsystem CMake fragments (avoids merge conflicts across parallel engine tracks).
+include(cmake/vm.cmake OPTIONAL)
+include(cmake/render.cmake OPTIONAL)
+include(cmake/audio.cmake OPTIONAL)
+
+if(TARGET we_core_tests)
     include(GoogleTest)
     gtest_discover_tests(we_core_tests)
 endif()

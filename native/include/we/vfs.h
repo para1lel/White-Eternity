@@ -68,6 +68,7 @@ class WepkArchive {
 
 class LayeredVfs {
    public:
+    LayeredVfs() noexcept : hash_fn_(&WepkHash64) {}
     explicit LayeredVfs(Hash64Fn hash_fn) noexcept : hash_fn_(hash_fn) {}
 
     // Lower priority number wins (0 = external override, 1 = patch.pak, 2 = companion base paks).

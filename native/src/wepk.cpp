@@ -2,6 +2,7 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <cstring>
@@ -52,6 +53,10 @@ bool ValidateWepkHeader(const WepkHeader& header, size_t total_size) noexcept {
         return false;
     }
     return true;
+}
+
+uint64_t WepkHash64(const void* data, size_t len) noexcept {
+    return XXH3_64bits(data, len);
 }
 
 std::string Cp932CaseFold(std::string_view raw_cp932) {

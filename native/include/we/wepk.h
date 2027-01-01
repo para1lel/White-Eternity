@@ -86,4 +86,7 @@ static_assert(sizeof(WepkFrameSlice) == 8, "WepkFrameSlice must be exactly 8 byt
 
 [[nodiscard]] bool ValidateWepkHeader(const WepkHeader& header, size_t total_size) noexcept;
 
+// Computes canonical WEPK entry hash using XXH3_64bits (matches tools/packer).
+[[nodiscard]] uint64_t WepkHash64(const void* data, size_t len) noexcept;
+
 }  // namespace we

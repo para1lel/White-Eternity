@@ -1,11 +1,17 @@
 #include "we/wepk.h"
 
+#include <ft2build.h>
+#include FT_FREETYPE_H
 #include <gtest/gtest.h>
+#include <opusfile.h>
+#include <webp/decode.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -13,16 +19,6 @@
 #include "we/vfs.h"
 
 namespace {
-
-uint64_t SimpleFnv1a64(const void* data, size_t len) {
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 uint64_t CollidingHash64(const void* /*data*/, size_t /*len*/) {
     return 0x123456789ABCDEF0ULL;
@@ -154,18 +150,27 @@ TEST(WepkFormatTest, MountLookupAndHashCollisionTieBreak) {
     EXPECT_FALSE(miss.has_value());
 }
 
+TEST(WepkFormatTest, Xxh3VectorsMatchPacker) {
+    const auto h = [](std::string_view s) { return we::WepkHash64(s.data(), s.size()); };
+    EXPECT_EQ(h(""), 0x2d06800538d394c2ULL);
+    EXPECT_EQ(h("graph/opt_001"), 0x6bdb4e865baba799ULL);
+    EXPECT_EQ(h("bgm2/002"), 0xd61a39372ba54791ULL);
+    EXPECT_EQ(h("voice_sv/001002003"), 0x6ac4be8e0712deb3ULL);
+    EXPECT_EQ(h("graph_bs/chr_\x82\xe8\x82\xf1\x82\xcb"), 0x93a7ce2f2c835680ULL);
+}
+
 TEST(WepkFormatTest, LayeredVfsPriorityOverride) {
     const auto base_bytes =
-        BuildInMemoryWepk(we::DomainId::kGraph, {{"graph/opt_001", {'J', 'P'}}}, &SimpleFnv1a64);
+        BuildInMemoryWepk(we::DomainId::kGraph, {{"graph/opt_001", {'J', 'P'}}}, &we::WepkHash64);
     const auto patch_bytes = BuildInMemoryWepk(
-        we::DomainId::kPatch, {{"graph/opt_001", {'C', 'N', '!'}}}, &SimpleFnv1a64);
+        we::DomainId::kPatch, {{"graph/opt_001", {'C', 'N', '!'}}}, &we::WepkHash64);
 
     auto base = std::make_shared<we::WepkArchive>();
     auto patch = std::make_shared<we::WepkArchive>();
     ASSERT_EQ(base->MountMemory(base_bytes), we::StatusCode::kOk);
     ASSERT_EQ(patch->MountMemory(patch_bytes), we::StatusCode::kOk);
 
-    we::LayeredVfs vfs(&SimpleFnv1a64);
+    we::LayeredVfs vfs;
     vfs.AddArchive(2, base);
     vfs.AddArchive(1, patch);
 
@@ -174,6 +179,22 @@ TEST(WepkFormatTest, LayeredVfsPriorityOverride) {
     ASSERT_EQ(resolved->payload.size(), 3U);
     EXPECT_EQ(resolved->payload[0], 'C');
     EXPECT_EQ(resolved->payload[1], 'N');
+}
+
+TEST(ThirdPartySmokeTest, DecodeLibrariesLinkAndInitialize) {
+    EXPECT_GT(WebPGetDecoderVersion(), 0);
+    EXPECT_GT(ZSTD_versionNumber(), 0U);
+    EXPECT_NE(opus_get_version_string(), nullptr);
+
+    FT_Library ft = nullptr;
+    ASSERT_EQ(FT_Init_FreeType(&ft), 0);
+    ASSERT_NE(ft, nullptr);
+    FT_Done_FreeType(ft);
+
+    const auto parsed = nlohmann::json::parse(R"({"駅":"你","count":1136})");
+    EXPECT_EQ(parsed.at("count").get<int>(), 1136);
+    const unsigned char not_ogg[64] = {'N', 'O', 'T', '_', 'O', 'G', 'G', '!'};
+    EXPECT_EQ(op_test(nullptr, not_ogg, sizeof(not_ogg)), OP_ENOTFORMAT);
 }
 
 TEST(EngineStubTest, LifecycleAndIdleTransition) {
