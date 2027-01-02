@@ -161,6 +161,7 @@ struct NativeRuntime {
     ALooper* main_looper = nullptr;
     std::atomic<bool> wake_requested{true};
     std::atomic<bool> swappy_ever_initialized{false};
+    std::atomic<bool> exit_kill_process_on_destroy{false};
     std::atomic<uint64_t> active_session_id{0};
     int32_t mounted_pack_count = 0;
     bool assets_bootstrapped = false;
@@ -779,6 +780,11 @@ Java_com_whiteeternity_game_MainActivity_nativeOnBackPressed(JNIEnv* /*env*/, jo
     rt.WakeLooper();
 }
 
+JNIEXPORT jboolean JNICALL Java_com_whiteeternity_game_MainActivity_nativeConsumeExitKillFlag(
+    JNIEnv* /*env*/, jobject /*thiz*/) {
+    return GetRuntime().exit_kill_process_on_destroy.exchange(false) ? JNI_TRUE : JNI_FALSE;
+}
+
 void android_main(android_app* app) {
     auto& rt = GetRuntime();
     const uint64_t my_session = ++rt.active_session_id;
@@ -866,11 +872,13 @@ void android_main(android_app* app) {
             }
             rt.oboe_driver.Pause();
             rt.engine.Video().MovieStop();
-            // Reset engine state BEFORE GameActivity_finish() so an immediate same-process
-            // warm relaunch on HyperOS boots fresh instead of seeing stale HasExitRequested().
+            // Reset engine state BEFORE GameActivity_finish() and ask MainActivity.onDestroy()
+            // to terminate the cached process after super.onDestroy() completes so a relaunch
+            // starts a clean AGDK GameActivity + SwappyGL instance with zero ANR or UAF.
             rt.engine.SetThumbnailCallback(nullptr);
             rt.engine.ResetGame();
             rt.assets_bootstrapped = false;
+            rt.exit_kill_process_on_destroy.store(true);
             __android_log_print(
                 ANDROID_LOG_INFO, kLogTag,
                 "Game requested clean exit; waiting for Activity lifecycle teardown");

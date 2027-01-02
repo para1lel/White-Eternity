@@ -1,6 +1,7 @@
 package com.whiteeternity.game
 
 import android.os.Bundle
+import android.os.Process
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.WindowCompat
@@ -63,6 +64,9 @@ class MainActivity : GameActivity() {
     override fun onDestroy() {
         videoBridge.release()
         super.onDestroy()
+        if (nativeConsumeExitKillFlag()) {
+            Process.killProcess(Process.myPid())
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -100,6 +104,8 @@ class MainActivity : GameActivity() {
     private external fun nativeNotifyVideoFrame()
 
     private external fun nativeOnBackPressed()
+
+    private external fun nativeConsumeExitKillFlag(): Boolean
 
     companion object {
         init {
