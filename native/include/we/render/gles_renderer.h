@@ -79,8 +79,9 @@ class GlesRenderer {
     size_t max_vram_bytes_ = 256ULL * 1024 * 1024;
     size_t current_vram_bytes_ = 0;
 
-    // 5 shader programs + solid white 1x1 texture + quad VAO/VBO
+    // 6 shader programs + solid white 1x1 texture + quad VAO/VBO
     uint32_t prog_sprite_ = 0;
+    uint32_t prog_sprite_parts_ = 0;
     uint32_t prog_dissolve_ = 0;
     uint32_t prog_text_ = 0;
     uint32_t prog_snow_ = 0;
@@ -89,6 +90,7 @@ class GlesRenderer {
     uint32_t quad_vbo_ = 0;
     uint32_t snow_instance_vbo_ = 0;
     uint32_t white_tex_ = 0;
+    uint32_t transparent_tex_ = 0;
 
     // Virtual 1920x1080 scene FBO + previous-scene snapshot FBO for Dissolve
     uint32_t scene_fbo_ = 0;
@@ -117,6 +119,13 @@ class GlesRenderer {
                           float w, float h, float u0, float v0, float u1, float v1, float ox,
                           float oy, float rot_deg, float sx, float sy, float r, float g, float b,
                           float a, BlendMode blend, const float* st_matrix = nullptr);
+    void DrawSpriteWithParts(uint32_t body_tex, uint32_t parts_tex, uint32_t prev_parts_tex,
+                             bool has_prev, float x, float y, float w, float h, float u0, float v0,
+                             float u1, float v1, float ox, float oy, float rot_deg, float sx,
+                             float sy, float body_r, float body_g, float body_b, float prim_alpha,
+                             float parts_r, float parts_g, float parts_b, float parts_blend,
+                             const float parts_rect[4], const float prev_parts_rect[4],
+                             BlendMode blend);
     void DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex, uint32_t flake_w,
                        uint32_t flake_h);
     void BlitTextureToScreen(uint32_t tex_id);

@@ -29,6 +29,7 @@ namespace {
 
 constexpr const char* kLogTag = "WhiteEternity";
 constexpr int32_t kIdleVmTimerPollMs = 100;
+constexpr int32_t kActiveVideoPollMs = 16;
 
 int64_t NowMonotonicMs() noexcept {
     using namespace std::chrono;
@@ -704,10 +705,12 @@ void android_main(android_app* app) {
                 timeout_ms = 0;
             } else if (ctx.has_window && ctx.resumed) {
                 const int32_t gesture_ms = rt.engine.Input().NextWakeupMs(now_ms);
+                const int32_t poll_cap =
+                    rt.engine.Video().IsPlaying() ? kActiveVideoPollMs : kIdleVmTimerPollMs;
                 if (gesture_ms >= 0) {
-                    timeout_ms = std::min(gesture_ms, kIdleVmTimerPollMs);
-                } else if (rt.engine.IsGameLoaded()) {
-                    timeout_ms = kIdleVmTimerPollMs;
+                    timeout_ms = std::min(gesture_ms, poll_cap);
+                } else if (rt.engine.IsGameLoaded() || rt.engine.Video().IsPlaying()) {
+                    timeout_ms = poll_cap;
                 }
             }
         }

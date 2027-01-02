@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -515,12 +516,17 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     scene.PrimSetNull(796);
     EXPECT_EQ(scene.BuildDrawList().size(), 2U);
 
-    // PrimSetNull(0) detaches all root children while preserving root group 0 for re-attachment
+    // #213 OP movie_01.mp4 regression: PrimSetNull(0) (called by HCB z-order helper 0x040d47
+    // immediately after PrimGroupIn(292, 0)) MUST preserve root 0's children so prim 292 stays
+    // attached and visible in BuildDrawList()!
     scene.PrimSetNull(0);
-    EXPECT_TRUE(scene.BuildDrawList().empty());
-    scene.PrimGroupIn(10, 0);
-    scene.PrimGroupIn(292, 0);
-    EXPECT_EQ(scene.BuildDrawList().size(), 2U);
+    scene.PrimGroupIn(774, 0);
+    const auto post_null0 = scene.BuildDrawList();
+    ASSERT_EQ(post_null0.size(), 2U);
+    EXPECT_EQ(post_null0[1].prim_id, 292);
+    EXPECT_TRUE(post_null0[1].is_movie_slot);
+    scene.PrimGroupOut(774);
+    scene.PrimSetNull(774);
 
     // Capture software thumbnail (160x90) and verify blue tile pixels appear
     auto thumb = scene.CaptureThumbnail(160, 90);
@@ -766,13 +772,14 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
 
     // 3D Z-projected 4K CG (yuki_e03a6): wh=3840x2160, xy=(0,0), op=(1920,1080), z=2000
     // -> z_scale=0.5, cmd.xy + cmd.op == (960, 540), projecting to exact [0..1920] x [0..1080]!
-    scene.V3DSet(0, 0, 0);
-    scene.PrimSetNull(0);
-    scene.PrimSetTile(300, 10, 0, 0, 3840, 2160);
-    scene.PrimSetOP(300, 1920, 1080);
-    scene.PrimSetZ(300, 2000);
-    scene.PrimGroupIn(300, 0);
-    const auto zlist = scene.BuildDrawList();
+    SceneState zscene;
+    zscene.ColorSet(10, ColorRgba{64, 128, 255, 255});
+    zscene.V3DSet(0, 0, 0);
+    zscene.PrimSetTile(300, 10, 0, 0, 3840, 2160);
+    zscene.PrimSetOP(300, 1920, 1080);
+    zscene.PrimSetZ(300, 2000);
+    zscene.PrimGroupIn(300, 0);
+    const auto zlist = zscene.BuildDrawList();
     ASSERT_EQ(zlist.size(), 1U);
     EXPECT_FLOAT_EQ(zlist[0].scale_x, 0.5F);
     EXPECT_FLOAT_EQ(zlist[0].scale_y, 0.5F);
@@ -788,22 +795,24 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
     EXPECT_FLOAT_EQ(top_y, 0.0F);
     EXPECT_FLOAT_EQ(bottom_y, 1080.0F);
     // Hit test covers [0..1920] x [0..1080]
-    EXPECT_TRUE(scene.PrimHit(300, false, 10, 10));
-    EXPECT_TRUE(scene.PrimHit(300, false, 1910, 1070));
+    EXPECT_TRUE(zscene.PrimHit(300, false, 10, 10));
+    EXPECT_TRUE(zscene.PrimHit(300, false, 1910, 1070));
 
-    // PartsAssign(parts_slot, graph_slot) composites expression patch ON TOP of body GraphSlot
-    // without modifying prims_[7] or overwriting graphs_[1500] (WhiteEternity_FHD.exe 0x429700)!
-    scene.PrimSetNull(0);
-    scene.PrimGroupIn(7, 0);
-    scene.PrimSetTile(70, 10, 50, 50, 100, 100);
-    scene.PrimGroupIn(70, 7);  // prim 7 becomes a character group
-    ASSERT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
+    // PartsAssign(parts_slot, graph_slot) attaches expression overlay directly onto the body
+    // RenderCommand so body + expression composite at internal alpha=1.0 BEFORE applying primitive
+    // alpha once (zero 2a-a^2 double-blended face box during fades!).
+    SceneState pscene;
+    pscene.ColorSet(10, ColorRgba{64, 128, 255, 255});
+    pscene.PrimGroupIn(7, 0);
+    pscene.PrimSetTile(70, 10, 50, 50, 100, 100);
+    pscene.PrimGroupIn(70, 7);  // prim 7 becomes a character group
+    ASSERT_EQ(pscene.GetPrimitive(7)->kind, PrimKind::kGroup);
 
     const fs::path bs_path = RepoRoot() / "build_assets" / "graphics" / "graphics_bs.pak";
     if (auto bs_pak = MountPakFile(bs_path)) {
         LayeredVfs bs_vfs;
         bs_vfs.AddArchive(2, bs_pak);
-        scene.SetVfs(&bs_vfs);
+        pscene.SetVfs(&bs_vfs);
         // Body: "graph_bs/CHR_アルビレオ_基_乗り" + Expression: "..._表情"
         const std::string body_key(
             "graph_bs/CHR_"
@@ -811,89 +820,243 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
         const std::string expr_key(
             "graph_bs/CHR_"
             "\x83\x41\x83\x8b\x83\x72\x83\x8c\x83\x49_\x8a\xee_\x8f\xe6\x82\xe8_\x95\x5c\x8f\xee");
-        scene.GraphLoad(1500, body_key);
-        ASSERT_NE(scene.GetGraphSlot(1500), nullptr);
-        ASSERT_NE(scene.GetGraphSlot(1500)->image, nullptr);
-        const uint32_t body_w = scene.GetGraphSlot(1500)->image->width;
-        const uint32_t body_h = scene.GetGraphSlot(1500)->image->height;
-        const uint16_t body_ox = scene.GetGraphSlot(1500)->image->offset_x;
-        const uint16_t body_oy = scene.GetGraphSlot(1500)->image->offset_y;
+        pscene.GraphLoad(1500, body_key);
+        ASSERT_NE(pscene.GetGraphSlot(1500), nullptr);
+        ASSERT_NE(pscene.GetGraphSlot(1500)->image, nullptr);
+        const uint32_t body_w = pscene.GetGraphSlot(1500)->image->width;
+        const uint32_t body_h = pscene.GetGraphSlot(1500)->image->height;
+        const uint16_t body_ox = pscene.GetGraphSlot(1500)->image->offset_x;
+        const uint16_t body_oy = pscene.GetGraphSlot(1500)->image->offset_y;
 
-        scene.PartsLoad(7, expr_key);
-        scene.PartsAssign(7, 1500);
-        scene.PartsSelect(7, 2);
-        scene.PartsRgb(7, 120, 90, 80);
+        pscene.PartsLoad(7, expr_key);
+        pscene.PartsAssign(7, 1500);
+        pscene.PartsSelect(7, 2);
+        pscene.PartsRgb(7, 120, 90, 80);
 
         // prim 7 MUST remain untouched kGroup, and GraphSlot[1500] MUST keep the full body image!
-        EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->image->width, body_w);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->image->height, body_h);
-        ASSERT_NE(scene.GetPartsSlot(7), nullptr);
-        ASSERT_NE(scene.GetPartsSlot(7)->current_image, nullptr);
-        EXPECT_EQ(scene.GetPartsSlot(7)->current_frame, 2);
-        const uint32_t face_w = scene.GetPartsSlot(7)->current_image->width;
-        const uint32_t face_h = scene.GetPartsSlot(7)->current_image->height;
-        const uint16_t face_ox = scene.GetPartsSlot(7)->current_image->offset_x;
-        const uint16_t face_oy = scene.GetPartsSlot(7)->current_image->offset_y;
+        EXPECT_EQ(pscene.GetPrimitive(7)->kind, PrimKind::kGroup);
+        EXPECT_EQ(pscene.GetGraphSlot(1500)->image->width, body_w);
+        EXPECT_EQ(pscene.GetGraphSlot(1500)->image->height, body_h);
+        ASSERT_NE(pscene.GetPartsSlot(7), nullptr);
+        ASSERT_NE(pscene.GetPartsSlot(7)->current_image, nullptr);
+        EXPECT_EQ(pscene.GetPartsSlot(7)->current_frame, 2);
+        const uint32_t face_w = pscene.GetPartsSlot(7)->current_image->width;
+        const uint32_t face_h = pscene.GetPartsSlot(7)->current_image->height;
+        const uint16_t face_ox = pscene.GetPartsSlot(7)->current_image->offset_x;
+        const uint16_t face_oy = pscene.GetPartsSlot(7)->current_image->offset_y;
 
-        // Bind body graph slot 1500 to prim 71 with Z-projection & scale, attach to root 0
-        scene.PrimSetNull(0);
-        scene.PrimSetSprt(71, 1500, 100, 40);
-        scene.PrimSetOP(71, 400, 600);
-        scene.PrimSetRS(71, 50, 1200);
-        scene.PrimSetZ(71, 1500);
-        scene.PrimGroupIn(71, 0);
+        // Bind body graph slot 1500 to prim 71 with alpha=128 fade & Z-projection -> ONE unified
+        // cmd!
+        pscene.PrimGroupOut(7);
+        pscene.PrimSetSprt(71, 1500, 100, 40);
+        pscene.PrimSetAlpha(71, 128);
+        pscene.PrimSetOP(71, 400, 600);
+        pscene.PrimSetRS(71, 50, 1200);
+        pscene.PrimSetZ(71, 1500);
+        pscene.PrimGroupIn(71, 0);
 
-        const auto char_cmds = scene.BuildDrawList();
-        ASSERT_EQ(char_cmds.size(), 2U);
+        const auto char_cmds = pscene.BuildDrawList();
+        ASSERT_EQ(char_cmds.size(), 1U);  // Unified single draw cmd (NO double-blended overlay!)
         EXPECT_EQ(char_cmds[0].kind, PrimKind::kSprite);
         EXPECT_EQ(char_cmds[0].w, static_cast<float>(body_w));
         EXPECT_EQ(char_cmds[0].h, static_cast<float>(body_h));
+        EXPECT_NEAR(char_cmds[0].alpha, 128.0F / 255.0F, 0.005F);
+        ASSERT_EQ(char_cmds[0].parts_overlays.size(), 1U);
+        const auto& ov = char_cmds[0].parts_overlays[0];
+        EXPECT_EQ(ov.frame_index, 2);
+        EXPECT_FLOAT_EQ(ov.width, static_cast<float>(face_w));
+        EXPECT_FLOAT_EQ(ov.height, static_cast<float>(face_h));
+        EXPECT_FLOAT_EQ(ov.offset_x, static_cast<float>(face_ox));
+        EXPECT_FLOAT_EQ(ov.offset_y, static_cast<float>(face_oy));
+        EXPECT_FLOAT_EQ(ov.tint_r, 1.2F);
 
-        EXPECT_EQ(char_cmds[1].kind, PrimKind::kParts);
-        EXPECT_EQ(char_cmds[1].frame_index, 2);
-        EXPECT_EQ(char_cmds[1].w, static_cast<float>(face_w));
-        EXPECT_EQ(char_cmds[1].h, static_cast<float>(face_h));
-        EXPECT_FLOAT_EQ(char_cmds[1].x, char_cmds[0].x + static_cast<float>(face_ox));
-        EXPECT_FLOAT_EQ(char_cmds[1].y, char_cmds[0].y + static_cast<float>(face_oy));
-        EXPECT_FLOAT_EQ(char_cmds[1].ox, char_cmds[0].ox - static_cast<float>(face_ox));
-        EXPECT_FLOAT_EQ(char_cmds[1].oy, char_cmds[0].oy - static_cast<float>(face_oy));
-        EXPECT_FLOAT_EQ(char_cmds[1].x + char_cmds[1].ox, char_cmds[0].x + char_cmds[0].ox);
-        EXPECT_FLOAT_EQ(char_cmds[1].y + char_cmds[1].oy, char_cmds[0].y + char_cmds[0].oy);
-        EXPECT_FLOAT_EQ(char_cmds[1].scale_x, char_cmds[0].scale_x);
-        EXPECT_FLOAT_EQ(char_cmds[1].rot_deg, char_cmds[0].rot_deg);
-        EXPECT_FLOAT_EQ(char_cmds[1].tint_r, 1.2F);
+        // No-op PartsMotion to same frame MUST NOT trigger a redundant crossfade!
+        pscene.PartsMotion(7, 2, 150);
+        EXPECT_FALSE(pscene.PartsMotionTest(7));
+
+        // PartsMotion to a new frame crossfades cleanly carrying prev_image + parts_blend
+        pscene.PartsMotion(7, 0, 200);
+        EXPECT_TRUE(pscene.PartsMotionTest(7));
+        pscene.TickAnimations(100);
+        const auto fade_cmds = pscene.BuildDrawList();
+        ASSERT_EQ(fade_cmds.size(), 1U);
+        ASSERT_EQ(fade_cmds[0].parts_overlays.size(), 1U);
+        EXPECT_NE(fade_cmds[0].parts_overlays[0].prev_image, nullptr);
+        EXPECT_NEAR(fade_cmds[0].parts_overlays[0].parts_blend, 0.5F, 0.01F);
 
         // Unloading parts slot 7 MUST NOT erase body graph slot 1500!
-        scene.PartsLoad(7, "");
-        ASSERT_NE(scene.GetGraphSlot(1500), nullptr);
-        EXPECT_EQ(scene.GetGraphSlot(1500)->image->width, body_w);
-        EXPECT_EQ(scene.BuildDrawList().size(), 1U);
+        pscene.PartsLoad(7, "");
+        ASSERT_NE(pscene.GetGraphSlot(1500), nullptr);
+        EXPECT_EQ(pscene.GetGraphSlot(1500)->image->width, body_w);
+        const auto body_only = pscene.BuildDrawList();
+        ASSERT_EQ(body_only.size(), 1U);
+        EXPECT_TRUE(body_only[0].parts_overlays.empty());
+
         // Fast-forward SetDeferImageDecode(true) skips throwaway CG/sprite decodes until
         // MaterializeDeferredResources() / SetDeferImageDecode(false) decodes ONLY visible slots!
-        scene.ImageCache().Clear();
-        scene.SetDeferImageDecode(true);
-        scene.GraphLoad(1600, body_key);  // Unused throwaway slot
-        scene.GraphLoad(1601, body_key);  // Visible slot
-        scene.PrimSetNull(0);
-        scene.PrimSetSprt(72, 1601, 0, 0);
-        scene.PrimGroupIn(72, 0);
-        EXPECT_EQ(scene.GetGraphSlot(1600)->image, nullptr);
-        EXPECT_EQ(scene.GetGraphSlot(1601)->image, nullptr);
-        EXPECT_EQ(scene.ImageCache().EntryCount(), 0U);
+        pscene.ImageCache().Clear();
+        pscene.SetDeferImageDecode(true);
+        pscene.GraphLoad(1600, body_key);  // Unused throwaway slot
+        pscene.GraphLoad(1601, body_key);  // Visible slot
+        pscene.PrimGroupOut(71);
+        pscene.PrimSetSprt(72, 1601, 0, 0);
+        pscene.PrimGroupIn(72, 0);
+        EXPECT_EQ(pscene.GetGraphSlot(1600)->image, nullptr);
+        EXPECT_EQ(pscene.GetGraphSlot(1601)->image, nullptr);
+        EXPECT_EQ(pscene.ImageCache().EntryCount(), 0U);
         // PrimHit still works via O(1) VFS metadata without decoding!
-        EXPECT_TRUE(scene.PrimHit(72, false, body_ox + 50, body_oy + 50));
-        EXPECT_EQ(scene.ImageCache().EntryCount(), 0U);
+        EXPECT_TRUE(pscene.PrimHit(72, false, body_ox + 50, body_oy + 50));
+        EXPECT_EQ(pscene.ImageCache().EntryCount(), 0U);
         // Turning off defer materializes ONLY visible slot 1601 (1600 stays undecoded!)
-        scene.SetDeferImageDecode(false);
-        EXPECT_EQ(scene.GetGraphSlot(1600)->image, nullptr);
-        ASSERT_NE(scene.GetGraphSlot(1601)->image, nullptr);
-        EXPECT_EQ(scene.GetGraphSlot(1601)->image->width, body_w);
-        scene.SetVfs(nullptr);
+        pscene.SetDeferImageDecode(false);
+        EXPECT_EQ(pscene.GetGraphSlot(1600)->image, nullptr);
+        ASSERT_NE(pscene.GetGraphSlot(1601)->image, nullptr);
+        EXPECT_EQ(pscene.GetGraphSlot(1601)->image->width, body_w);
+        pscene.SetVfs(nullptr);
     } else {
-        scene.PartsAssign(7, 1500);
-        EXPECT_EQ(scene.GetPrimitive(7)->kind, PrimKind::kGroup);
-        EXPECT_EQ(scene.GetPartsSlot(7)->target_graph_slot, 1500);
+        pscene.PartsAssign(7, 1500);
+        EXPECT_EQ(pscene.GetPrimitive(7)->kind, PrimKind::kGroup);
+        EXPECT_EQ(pscene.GetPartsSlot(7)->target_graph_slot, 1500);
+    }
+
+    // Synthetic host-only regression (#211/#213): always runs without external .pak files!
+    // Verifies (a) PrimSetNull(0) preserves prim 292 OP movie on root 0, (b) unified body+parts
+    // fade emits ONE RenderCommand with uniform alpha (zero double-blended face box), and (c)
+    // PartsMotion no-op guard + crossfade state never drops current_image to blank!
+    {
+        std::vector<uint8_t> body_rgba(160U * 90U * 4U, 0);
+        for (size_t i = 0; i < body_rgba.size(); i += 4U) {
+            body_rgba[i + 0] = 200;
+            body_rgba[i + 1] = 200;
+            body_rgba[i + 2] = 200;
+            body_rgba[i + 3] = 255;
+        }
+        // Build a minimal valid WEPK v1 (kRaw BGRA32) in /tmp for host testing
+        const fs::path tmp_pak = fs::temp_directory_path() / "we_render_parts_unified_test.pak";
+        {
+            constexpr uint16_t kPW = 40;
+            constexpr uint16_t kPH = 30;
+            constexpr size_t kPixBytes = static_cast<size_t>(kPW) * kPH * 4U;
+            // WepkCodec::kRaw expects BGRA32 -> decodes to RGBA (200, 40, 40, 255)
+            std::vector<uint8_t> payload(kPixBytes);
+            for (size_t i = 0; i < kPixBytes; i += 4U) {
+                payload[i + 0] = 40;   // B
+                payload[i + 1] = 40;   // G
+                payload[i + 2] = 200;  // R
+                payload[i + 3] = 255;  // A
+            }
+
+            const std::string key_str = "parts/test_expr";
+            const uint64_t khash = WepkHash64(key_str.data(), key_str.size());
+            const uint64_t index_off = sizeof(WepkHeader);
+            const uint64_t names_off = index_off + sizeof(WepkEntry);
+            const uint64_t data_off = (names_off + key_str.size() + 63U) & ~uint64_t{63U};
+
+            WepkHeader hdr{};
+            std::memcpy(hdr.magic, kWepkMagic, sizeof(kWepkMagic));
+            hdr.version = kWepkVersion;
+            hdr.domain_id = static_cast<uint16_t>(DomainId::kGraph);
+            hdr.entry_count = 1;
+            hdr.index_offset = index_off;
+            hdr.names_offset = names_off;
+            hdr.names_size = static_cast<uint64_t>(key_str.size());
+            hdr.data_offset = data_off;
+
+            WepkEntry e0{};
+            e0.name_hash64 = khash;
+            e0.data_offset = data_off;
+            e0.data_size = static_cast<uint32_t>(payload.size());
+            e0.name_offset = 0;
+            e0.name_len = static_cast<uint16_t>(key_str.size());
+            e0.codec = WepkCodec::kRaw;
+            e0.nvsg_type = static_cast<uint8_t>(NvsgType::kBgra32);
+            e0.width = kPW;
+            e0.height = kPH;
+            e0.offset_x = 60;
+            e0.offset_y = 20;
+            e0.frame_count = 2;
+
+            std::vector<uint8_t> pak_bytes(data_off + payload.size(), 0);
+            std::memcpy(pak_bytes.data(), &hdr, sizeof(hdr));
+            std::memcpy(pak_bytes.data() + index_off, &e0, sizeof(e0));
+            std::memcpy(pak_bytes.data() + names_off, key_str.data(), key_str.size());
+            std::memcpy(pak_bytes.data() + data_off, payload.data(), payload.size());
+            std::ofstream ofs(tmp_pak, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(pak_bytes.data()),
+                      static_cast<std::streamsize>(pak_bytes.size()));
+        }
+
+        auto synth_pak = MountPakFile(tmp_pak);
+        ASSERT_NE(synth_pak, nullptr);
+        LayeredVfs synth_vfs;
+        synth_vfs.AddArchive(1, synth_pak);
+
+        SceneState unified(&synth_vfs);
+        unified.GraphLoadRgba(10, 160, 90, body_rgba);
+        unified.PartsLoad(10, "parts/test_expr");
+        unified.PartsAssign(10, 10);
+        unified.PartsSelect(10, 0);
+        unified.PrimSetSprt(100, 10, 0, 0);
+        unified.PrimSetWH(100, 1920, 1080);
+        unified.PrimSetAlpha(100, 128);  // 50% fade!
+        unified.PrimGroupIn(100, 0);
+
+        // Must emit ONE unified RenderCommand (body + attached parts overlay), NOT two quads!
+        const auto cmds = unified.BuildDrawList();
+        ASSERT_EQ(cmds.size(), 1U);
+        EXPECT_EQ(cmds[0].kind, PrimKind::kSprite);
+        ASSERT_EQ(cmds[0].parts_overlays.size(), 1U);
+        EXPECT_EQ(cmds[0].parts_overlays[0].frame_index, 0);
+        EXPECT_FLOAT_EQ(cmds[0].parts_overlays[0].offset_x, 60.0F);
+        EXPECT_FLOAT_EQ(cmds[0].parts_overlays[0].offset_y, 20.0F);
+
+        // Software thumbnail verifies uniform 50% opacity across BOTH body (pixel 10,10) AND
+        // expression patch (pixel 70,30) over black: both red channels == 200 * (128/255) ~= 100
+        // (would have been ~150 on face with old 2a - a^2 double-blending!).
+        const auto synth_thumb = unified.CaptureThumbnail(160, 90);
+        const uint8_t body_r = synth_thumb.rgba[(10U * 160U + 10U) * 4U + 0U];
+        const uint8_t face_r = synth_thumb.rgba[(30U * 160U + 70U) * 4U + 0U];
+        const uint8_t face_g = synth_thumb.rgba[(30U * 160U + 70U) * 4U + 1U];
+        EXPECT_NEAR(body_r, 100, 2);
+        EXPECT_NEAR(face_r, 100, 2);
+        EXPECT_NEAR(face_g, 20, 2);
+
+        // No-op PartsMotion(10, 0, 150) when already on frame 0 does NOT start a redundant fade!
+        unified.PartsMotion(10, 0, 150);
+        EXPECT_FALSE(unified.PartsMotionTest(10));
+
+        // PartsMotion(10, 1, 200) crossfades cleanly without dropping prev_image or current_image
+        unified.PartsMotion(10, 1, 200);
+        EXPECT_TRUE(unified.PartsMotionTest(10));
+        unified.TickAnimations(100);
+        const auto fade_cmds = unified.BuildDrawList();
+        ASSERT_EQ(fade_cmds.size(), 1U);
+        ASSERT_EQ(fade_cmds[0].parts_overlays.size(), 1U);
+        EXPECT_NE(fade_cmds[0].parts_overlays[0].prev_image, nullptr);
+        EXPECT_NE(fade_cmds[0].parts_overlays[0].image, nullptr);
+        EXPECT_NEAR(fade_cmds[0].parts_overlays[0].parts_blend, 0.5F, 0.01F);
+
+        // Out-of-range frame request MUST NOT wipe current_image to nullptr!
+        unified.PartsSelect(10, 99);
+        EXPECT_NE(unified.GetPartsSlot(10)->current_image, nullptr);
+
+        // OP movie_01.mp4 sequence: PrimSetSprt(292, -2) -> PrimGroupIn(292, 0) -> PrimSetNull(0)
+        // -> PrimGroupIn(774, 0) MUST keep prim 292 in BuildDrawList()!
+        unified.PrimSetSprt(292, kMovieSpriteSlot, 0, 0);
+        unified.PrimSetWH(292, 1920, 1080);
+        unified.PrimGroupIn(292, 0);
+        unified.PrimSetNull(0);
+        unified.PrimGroupIn(774, 0);
+        bool found_movie = false;
+        for (const auto& c : unified.BuildDrawList()) {
+            if (c.prim_id == 292 && c.is_movie_slot) {
+                found_movie = true;
+            }
+        }
+        EXPECT_TRUE(found_movie);
+
+        std::error_code ec;
+        fs::remove(tmp_pak, ec);
     }
 }
 
@@ -944,7 +1107,9 @@ TEST(SceneStateTest, SnapshotSerializeAndRestoreReplacesStaleSceneCompletely) {
     ASSERT_GT(snap.size(), 64U);
 
     // Overwrite scene completely with a fake Title + Load screen (simulating Load from Title!)
-    scene.PrimSetNull(0);
+    scene.PrimGroupOut(12);
+    scene.PrimGroupOut(15);
+    scene.PrimGroupOut(20);
     scene.PrimSetTile(999, 1, 0, 0, 1920, 1080);
     scene.PrimGroupIn(999, 0);
     scene.TextClear(0);
@@ -978,13 +1143,13 @@ TEST(SceneStateTest, SnapshotSerializeAndRestoreReplacesStaleSceneCompletely) {
         EXPECT_NE(c.prim_id, 999);
     }
     if (bs_pak) {
-        ASSERT_EQ(restored_cmds.size(), 4U);  // tile 12, body 15, parts overlay 3, text 20
+        ASSERT_EQ(restored_cmds.size(), 3U);  // tile 12, unified body+parts 15, text 20
         EXPECT_EQ(restored_cmds[0].prim_id, 12);
         EXPECT_EQ(restored_cmds[1].prim_id, 15);
         EXPECT_EQ(restored_cmds[1].kind, PrimKind::kSprite);
-        EXPECT_EQ(restored_cmds[2].kind, PrimKind::kParts);
-        EXPECT_EQ(restored_cmds[2].frame_index, 1);
-        EXPECT_EQ(restored_cmds[3].prim_id, 20);
+        ASSERT_EQ(restored_cmds[1].parts_overlays.size(), 1U);
+        EXPECT_EQ(restored_cmds[1].parts_overlays[0].frame_index, 1);
+        EXPECT_EQ(restored_cmds[2].prim_id, 20);
     } else {
         ASSERT_EQ(restored_cmds.size(), 2U);  // tile 12, text 20
     }
@@ -1008,7 +1173,9 @@ TEST(SceneStateTest, SnapshotSerializeAndRestoreReplacesStaleSceneCompletely) {
     v2_blob.erase(v2_blob.begin() + static_cast<ptrdiff_t>(pitch_off),
                   v2_blob.begin() + static_cast<ptrdiff_t>(pitch_off + 4U));
 
-    scene.PrimSetNull(0);
+    scene.PrimGroupOut(12);
+    scene.PrimGroupOut(15);
+    scene.PrimGroupOut(20);
     scene.TextClear(0);
     ASSERT_TRUE(scene.RestoreSceneState(v2_blob));
     const TextBuffer* v2_tb = scene.Text().GetBuffer(0);

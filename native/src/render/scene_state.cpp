@@ -642,14 +642,17 @@ void SceneState::PartsSelect(int32_t parts_slot, int32_t frame_idx) {
         return;
     }
     auto& ps = it->second;
-    ps.current_frame = std::max(0, frame_idx);
+    const int32_t clamped_frame = std::max(0, frame_idx);
+    ps.current_frame = clamped_frame;
     ps.motion_active = false;
     ps.prev_image.reset();
     if (defer_decode_) {
         ps.current_image.reset();
     } else if (vfs_ != nullptr && !ps.canonical_key.empty()) {
-        ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
-                                                    static_cast<uint16_t>(ps.current_frame));
+        if (auto decoded = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
+                                                    static_cast<uint16_t>(clamped_frame))) {
+            ps.current_image = std::move(decoded);
+        }
     }
     dirty_ = true;
 }
@@ -668,16 +671,27 @@ void SceneState::PartsMotion(int32_t parts_slot, int32_t frame_idx, int32_t fade
         return;
     }
     auto& ps = it->second;
+    const int32_t clamped_frame = std::max(0, frame_idx);
+    if (clamped_frame == ps.current_frame && !ps.motion_active && ps.current_image) {
+        return;
+    }
+    std::shared_ptr<const DecodedImage> decoded;
+    if (!defer_decode_ && vfs_ != nullptr && !ps.canonical_key.empty()) {
+        decoded =
+            image_cache_.GetOrDecode(*vfs_, ps.canonical_key, static_cast<uint16_t>(clamped_frame));
+        if (!decoded) {
+            return;
+        }
+    }
     ps.prev_frame = ps.current_frame;
     ps.prev_image = ps.current_image;
-    ps.current_frame = std::max(0, frame_idx);
+    ps.current_frame = clamped_frame;
     if (defer_decode_) {
         ps.current_image.reset();
-    } else if (vfs_ != nullptr && !ps.canonical_key.empty()) {
-        ps.current_image = image_cache_.GetOrDecode(*vfs_, ps.canonical_key,
-                                                    static_cast<uint16_t>(ps.current_frame));
+    } else if (decoded) {
+        ps.current_image = std::move(decoded);
     }
-    if (fade_ms > 0) {
+    if (fade_ms > 0 && (ps.prev_image || defer_decode_)) {
         ps.motion_active = true;
         ps.motion_paused = false;
         ps.motion_elapsed_ms = 0;
@@ -733,13 +747,9 @@ void SceneState::PrimSetNull(int32_t prim_id) {
         return;
     }
     if (prim_id == 0) {
-        // PrimSetNull(0) detaches all root children while keeping prim 0 as the root group.
-        for (int32_t child : prims_[0].children) {
-            if (ValidPrim(child)) {
-                prims_[static_cast<size_t>(child)].parent_id = -1;
-            }
-        }
-        prims_[0].children.clear();
+        // Root group 0 is immutable in FVP (WhiteEternity.hcb 0x040d47 / AstralAirFinale.hcb
+        // 0x059fd1 calls PrimSetNull(0) immediately after PrimGroupIn(292, 0) for OP movie_01.mp4);
+        // NEVER detach root's children so prim 292 & exit dialogs remain attached!
         prims_[0].kind = PrimKind::kGroup;
         prims_[0].visible = true;
         prims_[0].alpha = 255;
@@ -1745,12 +1755,12 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                     cmd.asset_key = gs->canonical_key;
                     cmd.image = gs->image;
                     finalize_z_projection();
-                    const RenderCommand body_cmd = cmd;
-                    out.push_back(std::move(cmd));
 
-                    // Composite any PartsSlot assigned to this graph_slot ON TOP of the body sprite
-                    // at (parts_img->offset_x, parts_img->offset_y) per WhiteEternity_FHD.exe
-                    // 0x429700..0x429780.
+                    // Attach any PartsSlot bound to this graph_slot directly onto the body
+                    // RenderCommand so GlesRenderer composites expression(s) over the body at
+                    // internal alpha = 1.0 BEFORE applying primitive alpha once (eliminating
+                    // 2a - a^2 double-blended face boxes during fades and 25% blank-head flashes
+                    // during PartsMotion crossfades, per WhiteEternity_FHD.exe 0x429700..0x429780).
                     std::vector<std::pair<int32_t, const PartsSlot*>> attached_parts;
                     for (const auto& [pslot_id, ps] : parts_) {
                         if (ps.target_graph_slot == p.slot_id && ps.current_image &&
@@ -1763,41 +1773,43 @@ void SceneState::EmitPrimRecursive(int32_t prim_id, float parent_x, float parent
                     });
                     for (const auto& [pslot_id, ps] : attached_parts) {
                         const auto& pimg = *ps->current_image;
-                        const auto pox = static_cast<float>(pimg.offset_x);
-                        const auto poy = static_cast<float>(pimg.offset_y);
-                        RenderCommand overlay = body_cmd;
-                        overlay.kind = PrimKind::kParts;
-                        overlay.slot_id = pslot_id;
-                        overlay.frame_index = ps->current_frame;
-                        overlay.u = 0.0F;
-                        overlay.v = 0.0F;
-                        overlay.w = static_cast<float>(pimg.width);
-                        overlay.h = static_cast<float>(pimg.height);
-                        overlay.ox = body_cmd.ox - pox;
-                        overlay.oy = body_cmd.oy - poy;
-                        overlay.x = body_cmd.x + pox;
-                        overlay.y = body_cmd.y + poy;
+                        PartsOverlay ov{};
+                        ov.slot_id = pslot_id;
+                        ov.frame_index = ps->current_frame;
+                        ov.offset_x = static_cast<float>(pimg.offset_x);
+                        ov.offset_y = static_cast<float>(pimg.offset_y);
+                        ov.width = static_cast<float>(pimg.width);
+                        ov.height = static_cast<float>(pimg.height);
                         if (ps->r != 100 || ps->g != 100 || ps->b != 100) {
-                            overlay.tint_r = static_cast<float>(ps->r) / 100.0F;
-                            overlay.tint_g = static_cast<float>(ps->g) / 100.0F;
-                            overlay.tint_b = static_cast<float>(ps->b) / 100.0F;
+                            ov.tint_r = static_cast<float>(ps->r) / 100.0F;
+                            ov.tint_g = static_cast<float>(ps->g) / 100.0F;
+                            ov.tint_b = static_cast<float>(ps->b) / 100.0F;
+                        } else {
+                            ov.tint_r = cmd.tint_r;
+                            ov.tint_g = cmd.tint_g;
+                            ov.tint_b = cmd.tint_b;
                         }
-                        overlay.asset_key = ps->canonical_key;
-                        overlay.image = ps->current_image;
-                        if (ps->motion_active && ps->prev_image && ps->motion_duration_ms > 0) {
-                            overlay.prev_frame_index = ps->prev_frame;
-                            overlay.prev_image = ps->prev_image;
-                            overlay.parts_blend =
+                        ov.asset_key = ps->canonical_key;
+                        ov.image = ps->current_image;
+                        if (ps->motion_active && ps->prev_image && !ps->prev_image->Empty() &&
+                            ps->motion_duration_ms > 0) {
+                            ov.prev_frame_index = ps->prev_frame;
+                            ov.prev_offset_x = static_cast<float>(ps->prev_image->offset_x);
+                            ov.prev_offset_y = static_cast<float>(ps->prev_image->offset_y);
+                            ov.prev_width = static_cast<float>(ps->prev_image->width);
+                            ov.prev_height = static_cast<float>(ps->prev_image->height);
+                            ov.prev_image = ps->prev_image;
+                            ov.parts_blend =
                                 std::clamp(static_cast<float>(ps->motion_elapsed_ms) /
                                                static_cast<float>(ps->motion_duration_ms),
                                            0.0F, 1.0F);
                         } else {
-                            overlay.prev_frame_index = -1;
-                            overlay.prev_image.reset();
-                            overlay.parts_blend = 1.0F;
+                            ov.prev_frame_index = -1;
+                            ov.parts_blend = 1.0F;
                         }
-                        out.push_back(std::move(overlay));
+                        cmd.parts_overlays.push_back(std::move(ov));
                     }
+                    out.push_back(std::move(cmd));
                 }
             }
         } else if (p.kind == PrimKind::kParts) {
@@ -1997,17 +2009,50 @@ SaveThumbnail SceneState::CaptureThumbnail(uint32_t w, uint32_t h) {
                                                               static_cast<float>(img.width)));
                     const uint8_t* src =
                         img.pixels.data() + (static_cast<size_t>(iy) * img.width + ix) * 4U;
+                    float cr = std::clamp(static_cast<float>(src[0]) * cmd.tint_r, 0.0F, 255.0F);
+                    float cg = std::clamp(static_cast<float>(src[1]) * cmd.tint_g, 0.0F, 255.0F);
+                    float cb = std::clamp(static_cast<float>(src[2]) * cmd.tint_b, 0.0F, 255.0F);
+                    float ca = static_cast<float>(src[3]) / 255.0F;
+                    for (const auto& ov : cmd.parts_overlays) {
+                        if (!ov.image || ov.image->format != PixelFormat::kRgba8 ||
+                            ov.image->Empty()) {
+                            continue;
+                        }
+                        const auto ox0 = static_cast<int32_t>(ov.offset_x);
+                        const auto oy0 = static_cast<int32_t>(ov.offset_y);
+                        const int32_t px = static_cast<int32_t>(ix) - ox0;
+                        const int32_t py = static_cast<int32_t>(iy) - oy0;
+                        if (px < 0 || py < 0 || std::cmp_greater_equal(px, ov.image->width) ||
+                            std::cmp_greater_equal(py, ov.image->height)) {
+                            continue;
+                        }
+                        const uint8_t* psrc =
+                            ov.image->pixels.data() +
+                            (static_cast<size_t>(py) * ov.image->width + static_cast<size_t>(px)) *
+                                4U;
+                        const float pa = static_cast<float>(psrc[3]) / 255.0F;
+                        if (pa <= 0.0F) {
+                            continue;
+                        }
+                        const float pr =
+                            std::clamp(static_cast<float>(psrc[0]) * ov.tint_r, 0.0F, 255.0F);
+                        const float pg =
+                            std::clamp(static_cast<float>(psrc[1]) * ov.tint_g, 0.0F, 255.0F);
+                        const float pb =
+                            std::clamp(static_cast<float>(psrc[2]) * ov.tint_b, 0.0F, 255.0F);
+                        const float out_a = pa + ca * (1.0F - pa);
+                        if (out_a > 1e-4F) {
+                            cr = (pr * pa + cr * ca * (1.0F - pa)) / out_a;
+                            cg = (pg * pa + cg * ca * (1.0F - pa)) / out_a;
+                            cb = (pb * pa + cb * ca * (1.0F - pa)) / out_a;
+                            ca = out_a;
+                        }
+                    }
                     uint8_t* dst = thumb.rgba.data() + (static_cast<size_t>(ty) * w + tx) * 4U;
-                    const float a = cmd.alpha * (static_cast<float>(src[3]) / 255.0F);
-                    dst[0] = static_cast<uint8_t>(
-                        std::clamp(static_cast<float>(src[0]) * cmd.tint_r, 0.0F, 255.0F) * a +
-                        static_cast<float>(dst[0]) * (1.0F - a));
-                    dst[1] = static_cast<uint8_t>(
-                        std::clamp(static_cast<float>(src[1]) * cmd.tint_g, 0.0F, 255.0F) * a +
-                        static_cast<float>(dst[1]) * (1.0F - a));
-                    dst[2] = static_cast<uint8_t>(
-                        std::clamp(static_cast<float>(src[2]) * cmd.tint_b, 0.0F, 255.0F) * a +
-                        static_cast<float>(dst[2]) * (1.0F - a));
+                    const float a = cmd.alpha * ca;
+                    dst[0] = static_cast<uint8_t>(cr * a + static_cast<float>(dst[0]) * (1.0F - a));
+                    dst[1] = static_cast<uint8_t>(cg * a + static_cast<float>(dst[1]) * (1.0F - a));
+                    dst[2] = static_cast<uint8_t>(cb * a + static_cast<float>(dst[2]) * (1.0F - a));
                     dst[3] = 255;
                 }
             }

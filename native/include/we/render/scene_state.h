@@ -166,6 +166,30 @@ struct V3dCameraState {
     int32_t ease = 0;
 };
 
+// Expression/parts patch composited onto a parent body sprite at internal alpha = 1.0 BEFORE
+// applying the primitive's alpha once (preventing 2a - a^2 double-blended face rectangles and
+// 25% blank-head bleed-through during PartsMotion crossfades).
+struct PartsOverlay {
+    int32_t slot_id = -1;
+    int32_t frame_index = 0;
+    int32_t prev_frame_index = -1;
+    float parts_blend = 1.0F;
+    float offset_x = 0.0F;
+    float offset_y = 0.0F;
+    float width = 0.0F;
+    float height = 0.0F;
+    float prev_offset_x = 0.0F;
+    float prev_offset_y = 0.0F;
+    float prev_width = 0.0F;
+    float prev_height = 0.0F;
+    float tint_r = 1.0F;
+    float tint_g = 1.0F;
+    float tint_b = 1.0F;
+    std::string asset_key;
+    std::shared_ptr<const DecodedImage> image;
+    std::shared_ptr<const DecodedImage> prev_image;
+};
+
 // Flattened draw command produced by SceneState::BuildDrawList() for GLES3 or host tests.
 struct RenderCommand {
     PrimKind kind = PrimKind::kNull;
@@ -195,6 +219,7 @@ struct RenderCommand {
     std::string asset_key;
     std::shared_ptr<const DecodedImage> image;
     std::shared_ptr<const DecodedImage> prev_image;
+    std::vector<PartsOverlay> parts_overlays;
 };
 
 // Full FVP IRenderBackend implementation (host-testable + driven by GlesRenderer on Android).

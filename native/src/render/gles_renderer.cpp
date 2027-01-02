@@ -61,6 +61,60 @@ void main() {
 }
 )";
 
+// Shader 1b: Single-pass unified Body + Parts expression composite (with premultiplied prev->curr
+// PartsMotion crossfade) at internal alpha = 1.0 BEFORE applying primitive alpha once!
+constexpr const char* kSpritePartsFragmentShader = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv;
+uniform sampler2D u_body_tex;
+uniform sampler2D u_parts_tex;
+uniform sampler2D u_prev_parts_tex;
+uniform vec4 u_parts_rect;       // (ox/bw, oy/bh, pw/bw, ph/bh)
+uniform vec4 u_prev_parts_rect;  // (pox/bw, poy/bh, ppw/bw, pph/bh)
+uniform vec4 u_body_color;       // (tint_r, tint_g, tint_b, prim_alpha)
+uniform vec4 u_parts_color;      // (tint_r, tint_g, tint_b, parts_blend)
+uniform int u_has_prev;
+out vec4 frag_color;
+
+vec4 sample_subrect(sampler2D tex, vec2 body_uv, vec4 rect) {
+    if (rect.z <= 0.0 || rect.w <= 0.0) {
+        return vec4(0.0);
+    }
+    vec2 puv = (body_uv - rect.xy) / rect.zw;
+    if (puv.x < 0.0 || puv.x > 1.0 || puv.y < 0.0 || puv.y > 1.0) {
+        return vec4(0.0);
+    }
+    return texture(tex, puv);
+}
+
+void main() {
+    vec4 body = texture(u_body_tex, v_uv);
+    body.rgb = clamp(body.rgb * u_body_color.rgb, 0.0, 1.0);
+
+    vec4 curr = sample_subrect(u_parts_tex, v_uv, u_parts_rect);
+    curr.rgb = clamp(curr.rgb * u_parts_color.rgb, 0.0, 1.0);
+
+    vec4 expr;
+    if (u_has_prev != 0) {
+        vec4 prev = sample_subrect(u_prev_parts_tex, v_uv, u_prev_parts_rect);
+        prev.rgb = clamp(prev.rgb * u_parts_color.rgb, 0.0, 1.0);
+        float t = clamp(u_parts_color.a, 0.0, 1.0);
+        vec4 prev_pm = vec4(prev.rgb * prev.a, prev.a);
+        vec4 curr_pm = vec4(curr.rgb * curr.a, curr.a);
+        vec4 mix_pm = mix(prev_pm, curr_pm, t);
+        expr = (mix_pm.a > 1e-4) ? vec4(mix_pm.rgb / mix_pm.a, mix_pm.a) : vec4(0.0);
+    } else {
+        expr = curr;
+    }
+
+    float out_a = expr.a + body.a * (1.0 - expr.a);
+    vec3 out_rgb = (out_a > 1e-4)
+        ? (expr.rgb * expr.a + body.rgb * body.a * (1.0 - expr.a)) / out_a
+        : vec3(0.0);
+    frag_color = vec4(out_rgb, out_a * u_body_color.a);
+}
+)";
+
 // Shader 2: Dissolve transition (crossfade or type=3 L8 rule mask with soft edge feather)
 constexpr const char* kDissolveFragmentShader = R"(#version 300 es
 precision mediump float;
@@ -251,12 +305,13 @@ GlesRenderer::~GlesRenderer() {
 
 bool GlesRenderer::CompileAllShaders() {
     prog_sprite_ = LinkProgram(kQuadVertexShader, kSpriteFragmentShader);
+    prog_sprite_parts_ = LinkProgram(kQuadVertexShader, kSpritePartsFragmentShader);
     prog_dissolve_ = LinkProgram(kQuadVertexShader, kDissolveFragmentShader);
     prog_text_ = LinkProgram(kQuadVertexShader, kTextFragmentShader);
     prog_snow_ = LinkProgram(kSnowVertexShader, kSnowFragmentShader);
     prog_video_oes_ = LinkProgram(kVideoOesVertexShader, kVideoOesFragmentShader);
-    return prog_sprite_ != 0 && prog_dissolve_ != 0 && prog_text_ != 0 && prog_snow_ != 0 &&
-           prog_video_oes_ != 0;
+    return prog_sprite_ != 0 && prog_sprite_parts_ != 0 && prog_dissolve_ != 0 && prog_text_ != 0 &&
+           prog_snow_ != 0 && prog_video_oes_ != 0;
 }
 
 bool GlesRenderer::CreateFramebuffers() {
@@ -299,6 +354,14 @@ bool GlesRenderer::OnSurfaceCreated() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white_px);
 
+    // 1x1 transparent fallback texture (for standalone Parts crossfade without a body sprite)
+    const uint8_t transparent_px[4] = {0, 0, 0, 0};
+    glGenTextures(1, &transparent_tex_);
+    glBindTexture(GL_TEXTURE_2D, transparent_tex_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, transparent_px);
+
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
@@ -331,6 +394,7 @@ void GlesRenderer::DestroyResources() {
             tt = TextGpuTex{};
         }
         if (white_tex_ != 0) glDeleteTextures(1, &white_tex_);
+        if (transparent_tex_ != 0) glDeleteTextures(1, &transparent_tex_);
         if (scene_tex_ != 0) glDeleteTextures(1, &scene_tex_);
         if (prev_tex_ != 0) glDeleteTextures(1, &prev_tex_);
         if (dissolve_tex_ != 0) glDeleteTextures(1, &dissolve_tex_);
@@ -341,6 +405,7 @@ void GlesRenderer::DestroyResources() {
         if (quad_vbo_ != 0) glDeleteBuffers(1, &quad_vbo_);
         if (quad_vao_ != 0) glDeleteVertexArrays(1, &quad_vao_);
         if (prog_sprite_ != 0) glDeleteProgram(prog_sprite_);
+        if (prog_sprite_parts_ != 0) glDeleteProgram(prog_sprite_parts_);
         if (prog_dissolve_ != 0) glDeleteProgram(prog_dissolve_);
         if (prog_text_ != 0) glDeleteProgram(prog_text_);
         if (prog_snow_ != 0) glDeleteProgram(prog_snow_);
@@ -350,8 +415,9 @@ void GlesRenderer::DestroyResources() {
     tex_map_.clear();
     tex_lru_.clear();
     current_vram_bytes_ = 0;
-    prog_sprite_ = prog_dissolve_ = prog_text_ = prog_snow_ = prog_video_oes_ = 0;
-    quad_vao_ = quad_vbo_ = snow_instance_vbo_ = white_tex_ = 0;
+    prog_sprite_ = prog_sprite_parts_ = prog_dissolve_ = prog_text_ = prog_snow_ = prog_video_oes_ =
+        0;
+    quad_vao_ = quad_vbo_ = snow_instance_vbo_ = white_tex_ = transparent_tex_ = 0;
     scene_fbo_ = scene_tex_ = prev_fbo_ = prev_tex_ = dissolve_fbo_ = dissolve_tex_ = 0;
     last_present_fbo_ = 0;
     has_presented_frame_ = false;
@@ -484,6 +550,56 @@ void GlesRenderer::DrawTexturedQuad(uint32_t prog, uint32_t tex_id, bool is_exte
     glBindVertexArray(0);
 }
 
+void GlesRenderer::DrawSpriteWithParts(uint32_t body_tex, uint32_t parts_tex,
+                                       uint32_t prev_parts_tex, bool has_prev, float x, float y,
+                                       float w, float h, float u0, float v0, float u1, float v1,
+                                       float ox, float oy, float rot_deg, float sx, float sy,
+                                       float body_r, float body_g, float body_b, float prim_alpha,
+                                       float parts_r, float parts_g, float parts_b,
+                                       float parts_blend, const float parts_rect[4],
+                                       const float prev_parts_rect[4], BlendMode blend) {
+    if (blend == BlendMode::kAdditive) {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    } else {
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
+
+    glUseProgram(prog_sprite_parts_);
+    glBindVertexArray(quad_vao_);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, body_tex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, parts_tex);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D,
+                  (has_prev && prev_parts_tex != 0) ? prev_parts_tex : transparent_tex_);
+
+    glUniform4f(glGetUniformLocation(prog_sprite_parts_, "u_rect"), x, y, w, h);
+    glUniform2f(glGetUniformLocation(prog_sprite_parts_, "u_origin"), ox, oy);
+    glUniform2f(glGetUniformLocation(prog_sprite_parts_, "u_scale"), sx, sy);
+    glUniform1f(glGetUniformLocation(prog_sprite_parts_, "u_rot_rad"),
+                rot_deg * (std::numbers::pi_v<float> / 180.0F));
+    glUniform4f(glGetUniformLocation(prog_sprite_parts_, "u_uv_rect"), u0, v0, u1, v1);
+    glUniform2f(glGetUniformLocation(prog_sprite_parts_, "u_virtual"),
+                static_cast<float>(kVirtualWidth), static_cast<float>(kVirtualHeight));
+
+    glUniform1i(glGetUniformLocation(prog_sprite_parts_, "u_body_tex"), 0);
+    glUniform1i(glGetUniformLocation(prog_sprite_parts_, "u_parts_tex"), 1);
+    glUniform1i(glGetUniformLocation(prog_sprite_parts_, "u_prev_parts_tex"), 2);
+    glUniform4fv(glGetUniformLocation(prog_sprite_parts_, "u_parts_rect"), 1, parts_rect);
+    glUniform4fv(glGetUniformLocation(prog_sprite_parts_, "u_prev_parts_rect"), 1, prev_parts_rect);
+    glUniform4f(glGetUniformLocation(prog_sprite_parts_, "u_body_color"), body_r, body_g, body_b,
+                prim_alpha);
+    glUniform4f(glGetUniformLocation(prog_sprite_parts_, "u_parts_color"), parts_r, parts_g,
+                parts_b, parts_blend);
+    glUniform1i(glGetUniformLocation(prog_sprite_parts_, "u_has_prev"), has_prev ? 1 : 0);
+
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glActiveTexture(GL_TEXTURE0);
+    glBindVertexArray(0);
+}
+
 void GlesRenderer::DrawSnowLayer(const SnowLayerState& layer, uint32_t flake_tex, uint32_t flake_w,
                                  uint32_t flake_h) {
     if (!layer.active || layer.particles.empty() || layer.layer_alpha <= 0.001F) {
@@ -554,26 +670,56 @@ void GlesRenderer::DrawSceneCommands(SceneState& scene, uint32_t external_video_
             const float v0 = cmd.v / ih;
             const float u1 = std::min(1.0F, (cmd.u + cmd.w) / iw);
             const float v1 = std::min(1.0F, (cmd.v + cmd.h) / ih);
-            DrawTexturedQuad(prog_sprite_, tex, false, cmd.x, cmd.y, cmd.w, cmd.h, u0, v0, u1, v1,
-                             cmd.ox, cmd.oy, cmd.rot_deg, cmd.scale_x, cmd.scale_y, cmd.tint_r,
-                             cmd.tint_g, cmd.tint_b, cmd.alpha, cmd.blend);
+            if (!cmd.parts_overlays.empty() && cmd.parts_overlays[0].image) {
+                const auto& ov = cmd.parts_overlays[0];
+                const uint32_t ptex = GetOrUploadImage(
+                    ov.asset_key + "#" + std::to_string(ov.frame_index), *ov.image);
+                uint32_t prev_ptex = 0;
+                const bool has_prev =
+                    ov.prev_image && ov.prev_frame_index >= 0 && ov.parts_blend < 1.0F;
+                if (has_prev) {
+                    prev_ptex = GetOrUploadImage(
+                        ov.asset_key + "#" + std::to_string(ov.prev_frame_index), *ov.prev_image);
+                }
+                const float parts_rect[4] = {ov.offset_x / iw, ov.offset_y / ih, ov.width / iw,
+                                             ov.height / ih};
+                const float prev_parts_rect[4] = {
+                    has_prev ? (ov.prev_offset_x / iw) : 0.0F,
+                    has_prev ? (ov.prev_offset_y / ih) : 0.0F,
+                    has_prev ? (ov.prev_width / iw) : 0.0F,
+                    has_prev ? (ov.prev_height / ih) : 0.0F,
+                };
+                DrawSpriteWithParts(tex, ptex, prev_ptex, has_prev, cmd.x, cmd.y, cmd.w, cmd.h, u0,
+                                    v0, u1, v1, cmd.ox, cmd.oy, cmd.rot_deg, cmd.scale_x,
+                                    cmd.scale_y, cmd.tint_r, cmd.tint_g, cmd.tint_b, cmd.alpha,
+                                    ov.tint_r, ov.tint_g, ov.tint_b, ov.parts_blend, parts_rect,
+                                    prev_parts_rect, cmd.blend);
+            } else {
+                DrawTexturedQuad(prog_sprite_, tex, false, cmd.x, cmd.y, cmd.w, cmd.h, u0, v0, u1,
+                                 v1, cmd.ox, cmd.oy, cmd.rot_deg, cmd.scale_x, cmd.scale_y,
+                                 cmd.tint_r, cmd.tint_g, cmd.tint_b, cmd.alpha, cmd.blend);
+            }
             continue;
         }
         if (cmd.kind == PrimKind::kParts && cmd.image) {
-            if (cmd.prev_image && cmd.prev_frame_index >= 0 && cmd.parts_blend < 1.0F) {
-                const uint32_t ptex = GetOrUploadImage(
-                    cmd.asset_key + "#" + std::to_string(cmd.prev_frame_index), *cmd.prev_image);
-                DrawTexturedQuad(prog_sprite_, ptex, false, cmd.x, cmd.y, cmd.w, cmd.h, 0.0F, 0.0F,
-                                 1.0F, 1.0F, cmd.ox, cmd.oy, cmd.rot_deg, cmd.scale_x, cmd.scale_y,
-                                 cmd.tint_r, cmd.tint_g, cmd.tint_b,
-                                 cmd.alpha * (1.0F - cmd.parts_blend), cmd.blend);
-            }
             const uint32_t tex =
                 GetOrUploadImage(cmd.asset_key + "#" + std::to_string(cmd.frame_index), *cmd.image);
-            DrawTexturedQuad(prog_sprite_, tex, false, cmd.x, cmd.y, cmd.w, cmd.h, 0.0F, 0.0F, 1.0F,
-                             1.0F, cmd.ox, cmd.oy, cmd.rot_deg, cmd.scale_x, cmd.scale_y,
-                             cmd.tint_r, cmd.tint_g, cmd.tint_b, cmd.alpha * cmd.parts_blend,
-                             cmd.blend);
+            const bool has_prev =
+                cmd.prev_image && cmd.prev_frame_index >= 0 && cmd.parts_blend < 1.0F;
+            if (has_prev) {
+                const uint32_t ptex = GetOrUploadImage(
+                    cmd.asset_key + "#" + std::to_string(cmd.prev_frame_index), *cmd.prev_image);
+                static constexpr float kFullRect[4] = {0.0F, 0.0F, 1.0F, 1.0F};
+                DrawSpriteWithParts(transparent_tex_, tex, ptex, true, cmd.x, cmd.y, cmd.w, cmd.h,
+                                    0.0F, 0.0F, 1.0F, 1.0F, cmd.ox, cmd.oy, cmd.rot_deg,
+                                    cmd.scale_x, cmd.scale_y, 1.0F, 1.0F, 1.0F, cmd.alpha,
+                                    cmd.tint_r, cmd.tint_g, cmd.tint_b, cmd.parts_blend, kFullRect,
+                                    kFullRect, cmd.blend);
+            } else {
+                DrawTexturedQuad(prog_sprite_, tex, false, cmd.x, cmd.y, cmd.w, cmd.h, 0.0F, 0.0F,
+                                 1.0F, 1.0F, cmd.ox, cmd.oy, cmd.rot_deg, cmd.scale_x, cmd.scale_y,
+                                 cmd.tint_r, cmd.tint_g, cmd.tint_b, cmd.alpha, cmd.blend);
+            }
             continue;
         }
         if (cmd.kind == PrimKind::kTile) {
