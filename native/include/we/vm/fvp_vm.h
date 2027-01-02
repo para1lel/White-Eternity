@@ -56,8 +56,11 @@ class FvpVm {
 
     // Runs one frame of all active cooperative threads + timers + animations (matching 0x43f64d
     // loop). Returns false if VM has exited (ExitMode quit or all threads terminated) or hit a
-    // fatal error.
-    [[nodiscard]] bool StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread = 100000);
+    // fatal error. Real FVP is strictly cooperative (yields only on ThreadNext/Wait/DissolveWait);
+    // ALBUM/CG character switches (0x048fa3) scan 1,022 CG entries 16+ times after wiping prims
+    // 2600..3499 (~250k-350k insns before 0x09dd78 rebuilds UI), so default cap must stay well
+    // above 1M to avoid preempting mid-rebuild and flashing blank UI frames.
+    [[nodiscard]] bool StepFrame(int32_t dt_ms, uint32_t max_insns_per_thread = 4000000);
 
     // Direct global & state inspection (for tests, Save/Load, and Android native settings bridge).
     [[nodiscard]] RawFvpValue GetGlobal(uint16_t index) const noexcept;

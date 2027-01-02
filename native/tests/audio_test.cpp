@@ -452,6 +452,104 @@ TEST(InputBackendTest, Xiaomi20x9ProjectionAndGestures) {
     input.EndFrame();
 }
 
+TEST(InputBackendTest, HorizontalSliderScrollbarAndContinuousWheelDrag) {
+    we::InputBackend input;
+    // 1920x1080 1:1 surface for exact coordinate assertions.
+    input.SetSurfaceSize(1920, 1080);
+
+    constexpr uint32_t kLmbMask = we::InputBitMask(we::InputBit::kMouseLeft);
+    constexpr uint32_t kRmbMask = we::InputBitMask(we::InputBit::kMouseRight);
+    constexpr uint32_t kCtrlMask = we::InputBitMask(we::InputBit::kCtrl);
+    constexpr uint32_t kSpaceMask = we::InputBitMask(we::InputBit::kSpace);
+
+    // 1) Horizontal drag (OPTION slider): Down fires at touch-down coords (800, 320), then
+    //    cursor streams to 950 -> 1150 while kMouseLeft stays held (never triggering kCtrl),
+    //    and OnTouchUp emits InputGetUp(kMouseLeft).
+    input.OnTouchDown(0, 800.0f, 320.0f, 1, 1000);
+    input.OnTouchMove(0, 950.0f, 325.0f, 1030);
+    input.BeginFrame(1030);
+    EXPECT_NE(input.InputGetDown() & kLmbMask, 0U);
+    EXPECT_NE(input.InputGetState() & kLmbMask, 0U);
+    EXPECT_NEAR(input.InputGetCursX(), 800, 1);
+    EXPECT_NEAR(input.InputGetCursY(), 320, 1);
+    input.EndFrame();
+
+    // Frame after drag start advances cursor to live drag position (950, 325) while holding LMB.
+    input.BeginFrame(1046);
+    EXPECT_EQ(input.InputGetDown() & kLmbMask, 0U);
+    EXPECT_NE(input.InputGetState() & kLmbMask, 0U);
+    EXPECT_NEAR(input.InputGetCursX(), 950, 1);
+    EXPECT_NEAR(input.InputGetCursY(), 325, 1);
+    input.EndFrame();
+
+    // Continue dragging past long-press threshold (1400ms): kCtrl must NOT activate.
+    input.OnTouchMove(0, 1150.0f, 322.0f, 1400);
+    input.BeginFrame(1400);
+    EXPECT_NE(input.InputGetState() & kLmbMask, 0U);
+    EXPECT_EQ(input.InputGetState() & kCtrlMask, 0U);
+    EXPECT_NEAR(input.InputGetCursX(), 1150, 1);
+    input.EndFrame();
+
+    input.OnTouchUp(0, 1150.0f, 322.0f, 0, 1450);
+    input.BeginFrame(1450);
+    EXPECT_EQ(input.InputGetState() & kLmbMask, 0U);
+    EXPECT_NE(input.InputGetUp() & kLmbMask, 0U);
+    input.EndFrame();
+
+    // 2) Right-edge scrollbar vertical drag (vx >= 1720): holds kMouseLeft & tracks Y instead of
+    //    firing Hide UI (kSpace).
+    input.OnTouchDown(0, 1820.0f, 300.0f, 1, 2000);
+    input.OnTouchMove(0, 1822.0f, 450.0f, 2030);
+    input.BeginFrame(2030);
+    EXPECT_NE(input.InputGetDown() & kLmbMask, 0U);
+    EXPECT_EQ(input.InputGetDown() & kSpaceMask, 0U);
+    EXPECT_NEAR(input.InputGetCursY(), 300, 1);
+    input.EndFrame();
+
+    input.BeginFrame(2046);
+    EXPECT_NE(input.InputGetState() & kLmbMask, 0U);
+    EXPECT_NEAR(input.InputGetCursY(), 450, 1);
+    input.EndFrame();
+
+    // OnTouchCancel (e.g. APP_CMD_PAUSE) releases held LMB cleanly.
+    input.OnTouchCancel();
+    input.BeginFrame(2062);
+    EXPECT_EQ(input.InputGetState() & kLmbMask, 0U);
+    EXPECT_NE(input.InputGetUp() & kLmbMask, 0U);
+    input.EndFrame();
+
+    // 3) Continuous vertical swipe-up Backlog scroll: initial -60px emits +1, continued -200px
+    //    emits additional +2, and reversing downward +120px while still holding emits -1.
+    input.OnTouchDown(0, 960.0f, 800.0f, 1, 3000);
+    input.OnTouchMove(0, 960.0f, 720.0f, 3020);  // -80px -> initial +1
+    input.BeginFrame(3020);
+    EXPECT_EQ(input.InputGetWheel(), 1);
+    input.EndFrame();
+
+    input.OnTouchMove(0, 960.0f, 520.0f, 3050);  // additional -200px -> +2 ticks
+    input.BeginFrame(3050);
+    EXPECT_EQ(input.InputGetWheel(), 2);
+    input.EndFrame();
+
+    input.OnTouchMove(0, 960.0f, 640.0f, 3080);  // reverse +120px -> -1 tick
+    input.BeginFrame(3080);
+    EXPECT_EQ(input.InputGetWheel(), -1);
+    input.EndFrame();
+    input.OnTouchUp(0, 960.0f, 640.0f, 0, 3100);
+    input.BeginFrame(3100);
+    input.EndFrame();
+
+    // 4) Two-finger pinch where ONLY the second finger moves must suppress kMouseRight.
+    input.OnTouchDown(0, 800.0f, 540.0f, 1, 4000);
+    input.OnTouchDown(1, 1100.0f, 540.0f, 2, 4010);
+    input.OnTouchMove(1, 1250.0f, 540.0f, 4040);
+    input.OnTouchUp(1, 1250.0f, 540.0f, 1, 4060);
+    input.OnTouchUp(0, 800.0f, 540.0f, 0, 4070);
+    input.BeginFrame(4070);
+    EXPECT_EQ(input.InputGetDown() & kRmbMask, 0U);
+    input.EndFrame();
+}
+
 TEST(AndroidSaveBackendTest, AtomicWriteReadDeleteAndNoTmpLeftover) {
     const auto tmp_dir = std::filesystem::temp_directory_path() / "we_save_backend_test";
     std::error_code ec;

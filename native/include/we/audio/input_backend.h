@@ -61,7 +61,9 @@ class InputBackend final : public IInputBackend {
     static constexpr int64_t kLongPressMs = 250;
     static constexpr int32_t kTapHoverSettleFrames = 2;
     static constexpr float kSwipeThresholdPx = 60.0f;
+    static constexpr float kScrollStepPx = 90.0f;
     static constexpr float kTapSlopPx = 28.0f;
+    static constexpr int32_t kScrollbarEdgeVx = 1720;
 
     mutable std::mutex mutex_;
 
@@ -93,14 +95,27 @@ class InputBackend final : public IInputBackend {
     // Active touch gesture tracker
     bool primary_down_ = false;
     int32_t primary_id_ = -1;
+    int32_t second_id_ = -1;
     float down_x_ = 0.0f;
     float down_y_ = 0.0f;
+    float second_down_x_ = 0.0f;
+    float second_down_y_ = 0.0f;
     float last_x_ = 0.0f;
     float last_y_ = 0.0f;
+    float last_scroll_y_ = 0.0f;
+    int32_t down_vx_ = 0;
+    int32_t down_vy_ = 0;
+    int32_t live_vx_ = 0;
+    int32_t live_vy_ = 0;
+    bool live_in_ = false;
     int64_t down_time_ms_ = 0;
     bool moved_beyond_slop_ = false;
     bool swipe_consumed_ = false;
+    bool swipe_up_active_ = false;
     bool long_press_active_ = false;
+    bool lmb_drag_active_ = false;
+    bool drag_start_pending_ = false;
+    bool drag_release_pending_ = false;
     bool two_finger_seen_ = false;
     bool two_finger_moved_ = false;
     bool pending_tap_click_ = false;

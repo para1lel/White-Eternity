@@ -283,6 +283,7 @@ struct AppLoopContext {
     bool has_window = false;
     bool first_frame_drawn = false;
     bool resumed = false;
+    bool just_resumed = false;
     bool running = true;
 };
 
@@ -406,7 +407,12 @@ void ProcessGameActivityInputs(android_app* app) {
                 rt.wake_requested.store(true);
                 break;
             case AMOTION_EVENT_ACTION_MOVE:
-                rt.engine.Input().OnTouchMove(ptr.id, px, py, now);
+                for (uint32_t p = 0; p < ev.pointerCount; ++p) {
+                    const GameActivityPointerAxes& move_ptr = ev.pointers[p];
+                    rt.engine.Input().OnTouchMove(move_ptr.id,
+                                                  GameActivityPointerAxes_getX(&move_ptr),
+                                                  GameActivityPointerAxes_getY(&move_ptr), now);
+                }
                 rt.wake_requested.store(true);
                 break;
             case AMOTION_EVENT_ACTION_UP:
@@ -503,6 +509,7 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
             break;
         case APP_CMD_RESUME:
             ctx->resumed = true;
+            ctx->just_resumed = true;
             if (!rt.oboe_driver.IsRunning()) {
                 (void)rt.oboe_driver.Start();
             } else {
@@ -510,8 +517,12 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
             }
             rt.wake_requested.store(true);
             break;
+        case APP_CMD_LOST_FOCUS:
+            rt.engine.Input().OnTouchCancel();
+            break;
         case APP_CMD_PAUSE:
             ctx->resumed = false;
+            rt.engine.Input().OnTouchCancel();
             rt.oboe_driver.Pause();
             if (rt.engine.Vm() != nullptr) {
                 (void)rt.engine.Vm()->FlushGlobalSave();
@@ -736,7 +747,13 @@ void android_main(android_app* app) {
         ProcessGameActivityInputs(app);
 
         const int64_t tick_ms = NowMonotonicMs();
-        const double dt_ms = static_cast<double>(std::min<int64_t>(tick_ms - last_tick_ms, 50));
+        double dt_ms = 16.0;
+        if (ctx.just_resumed) {
+            ctx.just_resumed = false;
+            dt_ms = 16.0;
+        } else {
+            dt_ms = static_cast<double>(std::clamp<int64_t>(tick_ms - last_tick_ms, 0, 150));
+        }
         last_tick_ms = tick_ms;
 
         rt.engine.Input().BeginFrame(tick_ms);

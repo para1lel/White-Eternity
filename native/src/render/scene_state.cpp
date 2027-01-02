@@ -294,18 +294,18 @@ void SceneState::TickAnimations(int32_t dt_ms) {
                     p.anim_elapsed_ms -= dur;
                     if (p.anim_index + 1U < p.anim_frames.size()) {
                         ++p.anim_index;
-                        p.slot_id = p.anim_frames[p.anim_index].graph_slot;
+                        ApplyAnimFrame(p, p.anim_frames[p.anim_index].graph_slot);
                         any_changed = true;
                     } else if (p.anim_loop) {
                         p.anim_index = 0;
-                        p.slot_id = p.anim_frames[0].graph_slot;
+                        ApplyAnimFrame(p, p.anim_frames[0].graph_slot);
                         any_changed = true;
                         if (p.anim_frames.size() == 1U) {
                             p.anim_elapsed_ms %= dur;
                             break;
                         }
                     } else {
-                        p.slot_id = p.anim_frames.back().graph_slot;
+                        ApplyAnimFrame(p, p.anim_frames.back().graph_slot);
                         p.anim_active = false;
                         any_changed = true;
                         break;
@@ -452,7 +452,8 @@ bool SceneState::HasActiveAnimations() const {
             continue;
         }
         if (p.motion_alpha.active || p.motion_move.active || p.motion_rot.active ||
-            p.motion_scale.active || p.motion_z.active || p.anim_active) {
+            p.motion_scale.active || p.motion_z.active ||
+            (p.anim_active && p.visible && p.parent_id >= 0)) {
             return true;
         }
     }
@@ -722,6 +723,26 @@ bool SceneState::PartsMotionTest(int32_t parts_slot) const {
     return it != parts_.end() && it->second.motion_active;
 }
 
+void SceneState::ApplyAnimFrame(Primitive& target, int32_t src_prim_id) noexcept {
+    // Verified in WhiteEternity.hcb 0x09d80d..0x09d8d4 & 0x09e4d7..0x09e5d1 (ALBUM / CG MODE
+    // animated buttons) and 0x08ad9f..0x08cb94: MotionAnim arg1 is a template source prim_id whose
+    // (slot_id, u, v, w, h) define the animation frame on a shared sprite sheet! Fall back to raw
+    // graph_slot only when prims_[src_prim_id] is not an initialized sprite primitive.
+    if (ValidPrim(src_prim_id)) {
+        const auto& src = prims_[static_cast<size_t>(src_prim_id)];
+        if (src.kind == PrimKind::kSprite) {
+            target.kind = PrimKind::kSprite;
+            target.slot_id = src.slot_id;
+            target.u = src.u;
+            target.v = src.v;
+            target.w = src.w;
+            target.h = src.h;
+            return;
+        }
+    }
+    target.slot_id = src_prim_id;
+}
+
 void SceneState::DetachFromParent(int32_t prim_id) {
     auto& p = prims_[static_cast<size_t>(prim_id)];
     if (ValidNode(p.parent_id)) {
@@ -899,6 +920,10 @@ void SceneState::PrimSetSprt(int32_t prim_id, int32_t graph_slot, int32_t x, int
     p.slot_id = graph_slot;
     p.x = x;
     p.y = y;
+    p.u = 0;
+    p.v = 0;
+    p.w = 0;
+    p.h = 0;
     p.visible = true;
     dirty_ = true;
 }
@@ -912,6 +937,10 @@ void SceneState::PrimSetText(int32_t prim_id, int32_t text_slot, int32_t x, int3
     p.slot_id = text_slot;
     p.x = x;
     p.y = y;
+    p.u = 0;
+    p.v = 0;
+    p.w = 0;
+    p.h = 0;
     p.visible = true;
     dirty_ = true;
 }
@@ -1199,14 +1228,14 @@ void SceneState::MotionAnim(int32_t prim_id, int32_t graph_slot, int32_t dur_ms,
         p.anim_index = 0;
         p.anim_elapsed_ms = 0;
         p.anim_active = true;
-        p.slot_id = graph_slot;
+        ApplyAnimFrame(p, graph_slot);
     } else {
         p.anim_frames.push_back(AnimFrame{.graph_slot = graph_slot, .duration_ms = dur_ms});
         if (!p.anim_active && p.anim_frames.size() == 1U) {
             p.anim_index = 0;
             p.anim_elapsed_ms = 0;
             p.anim_active = true;
-            p.slot_id = graph_slot;
+            ApplyAnimFrame(p, graph_slot);
         }
     }
     dirty_ = true;

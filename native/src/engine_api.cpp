@@ -125,7 +125,9 @@ RenderMode Engine::Tick(double dt_ms) noexcept {
     }
 
     if (vm_ != nullptr) {
-        const auto clamped_dt = static_cast<int32_t>(std::clamp(dt_ms, 0.0, 50.0));
+        // Clamp to 200 ms (above Android's 100 ms idle timer poll interval) so AUTO mode timers
+        // advance at exact 1.0x real-time speed during IDLE_STATIC without leaping across pauses.
+        const auto clamped_dt = static_cast<int32_t>(std::clamp(dt_ms, 0.0, 200.0));
         (void)vm_->StepFrame(clamped_dt);
 
         // Fast-forward turbo loop: when Ctrl-hold or in-game SKIP mode is active, run up to 24

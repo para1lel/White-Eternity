@@ -1960,5 +1960,81 @@ TEST(FvpVmTest, BacklogVoiceIntIdPrimSetNullKeepCurrentAndLoadAudioSnapshot) {
     EXPECT_EQ(audio.restored_audio, audio.serialized_audio);
 }
 
+TEST(FvpVmTest, CooperativeUiRebuildDoesNotPreemptMidFrame) {
+    // Reproduces ALBUM/CG MODE character-tab switch (WhiteEternity.hcb 0x055401 -> 0x048fa3 ->
+    // 0x09dd78): wipes UI prims (PrimSetNull), scans >250k instructions of CG/unlock tables, then
+    // rebuilds UI sprites (PrimSetSprt) before yielding via ThreadNext. With the old 100k cap,
+    // StepFrame preempted mid-scan and rendered 2-3 completely blank UI frames!
+    std::vector<uint8_t> code;
+    auto push_sc = [&](uint16_t id) {
+        code.push_back(0x03);
+        code.push_back(static_cast<uint8_t>(id & 0xFFu));
+        code.push_back(static_cast<uint8_t>((id >> 8) & 0xFFu));
+    };
+    auto push_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+        }
+    };
+
+    code.insert(code.end(), {0x01, 0, 1});        // initstack args=0, locals=1 (L[0] = counter)
+    code.insert(code.end(), {0x0b, 0x28, 0x0a});  // PUSHI16 2600
+    push_sc(0);                                   // PrimSetNull(2600) — wipe UI!
+
+    // L[0] = 35000; while (L[0] > 0) { L[0] = L[0] - 1; } -> 35000 * 8 = 280,000 insns!
+    code.push_back(0x0a);
+    push_u32(35000u);
+    code.insert(code.end(), {0x16, 0});  // POPL L[0]
+
+    const uint32_t loop_pc = 4u + static_cast<uint32_t>(code.size());
+    code.insert(code.end(), {0x10, 0, 0x0c, 0, 0x24});  // PUSHL L[0], PUSHI8 0, GT
+    code.push_back(0x07);                               // JZ after_loop
+    const size_t jz_patch = code.size();
+    push_u32(0u);
+    code.insert(code.end(), {0x10, 0, 0x0c, 1, 0x1b, 0x16, 0});  // L[0] = L[0] - 1
+    code.push_back(0x06);                                        // JMP loop_pc
+    push_u32(loop_pc);
+
+    const uint32_t after_loop_pc = 4u + static_cast<uint32_t>(code.size());
+    for (int i = 0; i < 4; ++i) {
+        code[jz_patch + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((after_loop_pc >> (i * 8)) & 0xFFu);
+    }
+
+    // Rebuild UI sprite 2600 -> graph 2505 and yield for presentation!
+    code.insert(code.end(), {0x0b, 0x28, 0x0a, 0x0b, 0xc9, 0x09, 0x08, 0x08});
+    push_sc(1);  // PrimSetSprt(2600, 2505, 0, 0)
+    push_sc(2);  // ThreadNext()
+    code.push_back(0x04);
+
+    const auto bin =
+        BuildSyntheticHcb(code, 4, {{1, "PrimSetNull"}, {4, "PrimSetSprt"}, {0, "ThreadNext"}});
+    HcbProgram prog;
+    ASSERT_EQ(HcbLoader::Parse(bin, prog), StatusCode::kOk);
+
+    // 1. Default StepFrame(16) completes all ~280k insns atomically in ONE frame (zero blank flash)
+    {
+        MockRenderBackend render;
+        FvpVm vm(&prog, VmBackends{.render = &render});
+        ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+        ASSERT_TRUE(vm.StepFrame(16));
+        ASSERT_EQ(render.prim_sprts.size(), 1u);
+        EXPECT_EQ(render.prim_sprts[0], std::make_pair(2600, 2505));
+        EXPECT_GT(vm.Stats().instructions_executed, 250000u);
+        EXPECT_FALSE(vm.NeedsImmediateTick());
+    }
+
+    // 2. If a caller explicitly forces a tight cap, NeedsImmediateTick() stays true so we resume
+    //    immediately rather than idling on a half-executed frame.
+    {
+        MockRenderBackend render;
+        FvpVm vm(&prog, VmBackends{.render = &render});
+        ASSERT_EQ(vm.Reset(), StatusCode::kOk);
+        ASSERT_TRUE(vm.StepFrame(16, 1000));
+        EXPECT_TRUE(render.prim_sprts.empty());
+        EXPECT_TRUE(vm.NeedsImmediateTick());
+    }
+}
+
 }  // namespace
 }  // namespace we::vm

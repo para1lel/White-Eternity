@@ -1055,6 +1055,48 @@ TEST(SceneStateTest, HierarchyMotionsDissolveSnowAndIdleSleepTracking) {
         }
         EXPECT_TRUE(found_movie);
 
+        // #224 ALBUM / CG MODE regression: MotionAnim arg1 is a detached template prim_id whose
+        // (slot_id, u, v, w, h) define the animation frame on a shared sprite sheet (a_top_p1).
+        SceneState album;
+        album.GraphLoadRgba(2500, 160, 90, body_rgba);
+        // Detached template frame prims 2602 & 2603 sharing graph_slot 2500 with distinct UV/WH
+        album.PrimSetSprt(2602, 2500, 0, 0);
+        album.PrimSetUV(2602, 10, 20);
+        album.PrimSetWH(2602, 50, 30);
+        album.PrimSetSprt(2603, 2500, 0, 0);
+        album.PrimSetUV(2603, 10, 50);
+        album.PrimSetWH(2603, 50, 30);
+        // Visible animated button prim 2601 positioned at (300, 400) inside root 0
+        album.PrimSetSprt(2601, 2500, 0, 0);
+        album.PrimSetXY(2601, 300, 400);
+        album.PrimGroupIn(2601, 0);
+        album.MotionAnim(2601, 2602, 145, 1);
+        album.MotionAnim(2601, 2603, 145, kMotionKeepCurrent);
+        EXPECT_TRUE(album.HasActiveAnimations());
+        {
+            const auto acmds = album.BuildDrawList();
+            ASSERT_EQ(acmds.size(), 1U);
+            EXPECT_EQ(acmds[0].prim_id, 2601);
+            EXPECT_EQ(acmds[0].slot_id, 2500);  // Copied from template prim 2602, NOT 2602!
+            EXPECT_FLOAT_EQ(acmds[0].x, 300.0F);
+            EXPECT_FLOAT_EQ(acmds[0].y, 400.0F);
+            EXPECT_FLOAT_EQ(acmds[0].u, 10.0F);
+            EXPECT_FLOAT_EQ(acmds[0].v, 20.0F);
+            EXPECT_FLOAT_EQ(acmds[0].w, 50.0F);
+            EXPECT_FLOAT_EQ(acmds[0].h, 30.0F);
+        }
+        album.TickAnimations(150);
+        {
+            const auto acmds = album.BuildDrawList();
+            ASSERT_EQ(acmds.size(), 1U);
+            EXPECT_EQ(acmds[0].slot_id, 2500);
+            EXPECT_FLOAT_EQ(acmds[0].u, 10.0F);
+            EXPECT_FLOAT_EQ(acmds[0].v, 50.0F);  // Advanced to template prim 2603!
+        }
+        // Hiding unhovered animated button (HCB 0x09e722) allows LTPO 0 FPS idle sleep!
+        album.PrimSetDraw(2601, false);
+        EXPECT_FALSE(album.HasActiveAnimations());
+
         std::error_code ec;
         fs::remove(tmp_pak, ec);
     }

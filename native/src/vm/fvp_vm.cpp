@@ -330,7 +330,7 @@ bool FvpVm::NeedsImmediateTick() const noexcept {
         return true;
     }
     for (const auto& th : threads_) {
-        if (th.active && (th.wait_ms > 0 || th.waiting_dissolve)) {
+        if (th.active && (!th.yielded || th.wait_ms > 0 || th.waiting_dissolve)) {
             return true;
         }
     }

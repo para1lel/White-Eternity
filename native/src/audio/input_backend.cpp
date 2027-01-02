@@ -57,32 +57,61 @@ bool InputBackend::ProjectToVirtual(float phys_x, float phys_y, int32_t& out_vx,
 void InputBackend::OnTouchDown(int32_t pointer_id, float phys_x, float phys_y,
                                int32_t pointer_count, int64_t time_ms) noexcept {
     std::scoped_lock lock(mutex_);
+    if (pointer_count >= 2) {
+        two_finger_seen_ = true;
+        second_id_ = pointer_id;
+        second_down_x_ = phys_x;
+        second_down_y_ = phys_y;
+        if (long_press_active_) {
+            held_mask_ &= ~InputBitMask(InputBit::kCtrl);
+            long_press_active_ = false;
+        }
+        if (lmb_drag_active_) {
+            held_mask_ &= ~InputBitMask(InputBit::kMouseLeft);
+            lmb_drag_active_ = false;
+            drag_start_pending_ = false;
+            drag_release_pending_ = false;
+        }
+        return;
+    }
+
+    // If a rapid follow-up tap arrives at the same spot before the prior tap's hover settle
+    // finished, flush the previous tap pulse instead of silently dropping it.
+    if (pending_tap_click_ && std::hypot(phys_x - last_x_, phys_y - last_y_) <= kTapSlopPx * 2.0f) {
+        pending_pulse_mask_ |= InputBitMask(InputBit::kMouseLeft);
+    }
+
     int32_t vx = 0;
     int32_t vy = 0;
     const bool inside = ProjectToVirtual(phys_x, phys_y, vx, vy);
     curs_in_ = inside;
     curs_x_ = vx;
     curs_y_ = vy;
+    down_vx_ = vx;
+    down_vy_ = vy;
+    live_in_ = inside;
+    live_vx_ = vx;
+    live_vy_ = vy;
 
-    if (pointer_count >= 2) {
-        two_finger_seen_ = true;
-        if (long_press_active_) {
-            held_mask_ &= ~InputBitMask(InputBit::kCtrl);
-            long_press_active_ = false;
-        }
-        return;
+    if (lmb_drag_active_) {
+        held_mask_ &= ~InputBitMask(InputBit::kMouseLeft);
     }
-
     primary_down_ = true;
     primary_id_ = pointer_id;
+    second_id_ = -1;
     down_x_ = phys_x;
     down_y_ = phys_y;
     last_x_ = phys_x;
     last_y_ = phys_y;
+    last_scroll_y_ = phys_y;
     down_time_ms_ = time_ms;
     moved_beyond_slop_ = false;
     swipe_consumed_ = false;
+    swipe_up_active_ = false;
     long_press_active_ = false;
+    lmb_drag_active_ = false;
+    drag_start_pending_ = false;
+    drag_release_pending_ = false;
     two_finger_seen_ = false;
     two_finger_moved_ = false;
     pending_tap_click_ = false;
@@ -92,17 +121,13 @@ void InputBackend::OnTouchDown(int32_t pointer_id, float phys_x, float phys_y,
 void InputBackend::OnTouchMove(int32_t pointer_id, float phys_x, float phys_y,
                                int64_t /*time_ms*/) noexcept {
     std::scoped_lock lock(mutex_);
-    int32_t vx = 0;
-    int32_t vy = 0;
-    curs_in_ = ProjectToVirtual(phys_x, phys_y, vx, vy);
-    curs_x_ = vx;
-    curs_y_ = vy;
-
     if (two_finger_seen_) {
         if (primary_down_ && pointer_id == primary_id_) {
-            const float dx = phys_x - down_x_;
-            const float dy = phys_y - down_y_;
-            if (std::hypot(dx, dy) > kTapSlopPx) {
+            if (std::hypot(phys_x - down_x_, phys_y - down_y_) > kTapSlopPx) {
+                two_finger_moved_ = true;
+            }
+        } else if (pointer_id == second_id_) {
+            if (std::hypot(phys_x - second_down_x_, phys_y - second_down_y_) > kTapSlopPx) {
                 two_finger_moved_ = true;
             }
         }
@@ -113,6 +138,18 @@ void InputBackend::OnTouchMove(int32_t pointer_id, float phys_x, float phys_y,
         return;
     }
 
+    int32_t vx = 0;
+    int32_t vy = 0;
+    const bool inside = ProjectToVirtual(phys_x, phys_y, vx, vy);
+    live_in_ = inside;
+    live_vx_ = vx;
+    live_vy_ = vy;
+    if (!drag_start_pending_) {
+        curs_in_ = inside;
+        curs_x_ = vx;
+        curs_y_ = vy;
+    }
+
     last_x_ = phys_x;
     last_y_ = phys_y;
     const float dx = phys_x - down_x_;
@@ -121,11 +158,48 @@ void InputBackend::OnTouchMove(int32_t pointer_id, float phys_x, float phys_y,
         moved_beyond_slop_ = true;
     }
 
-    if (!swipe_consumed_ && !long_press_active_ && std::abs(dy) >= kSwipeThresholdPx &&
-        std::abs(dy) > std::abs(dx) * 1.25f) {
+    if (lmb_drag_active_) {
+        return;
+    }
+
+    if (swipe_up_active_) {
+        while ((phys_y - last_scroll_y_) <= -kScrollStepPx) {
+            pending_wheel_ += 1;
+            last_scroll_y_ -= kScrollStepPx;
+        }
+        while ((phys_y - last_scroll_y_) >= kScrollStepPx) {
+            pending_wheel_ -= 1;
+            last_scroll_y_ += kScrollStepPx;
+        }
+        return;
+    }
+
+    if (swipe_consumed_ || long_press_active_) {
+        return;
+    }
+
+    // Horizontal drags anywhere (OPTION sliders, BGM seek, CG pan) and vertical drags on the
+    // right-edge scrollbar strip (Backlog/Font scrollbars) hold kMouseLeft at the touch-down
+    // coordinate for 1 frame so FVP latches the control, then stream live cursor coordinates.
+    const bool horizontal_drag = std::abs(dx) >= std::abs(dy) * 0.8f;
+    const bool scrollbar_drag = down_vx_ >= kScrollbarEdgeVx;
+    if (moved_beyond_slop_ && (horizontal_drag || scrollbar_drag)) {
+        lmb_drag_active_ = true;
+        drag_start_pending_ = true;
+        drag_release_pending_ = false;
+        curs_in_ = true;
+        curs_x_ = down_vx_;
+        curs_y_ = down_vy_;
+        held_mask_ |= InputBitMask(InputBit::kMouseLeft);
+        return;
+    }
+
+    if (std::abs(dy) >= kSwipeThresholdPx && std::abs(dy) > std::abs(dx) * 1.25f) {
         swipe_consumed_ = true;
         if (dy < 0.0f) {
-            // Swipe up -> Wheel up / Backlog
+            // Swipe up -> Wheel up / Backlog (+ continuous wheel scroll while held)
+            swipe_up_active_ = true;
+            last_scroll_y_ = phys_y;
             pending_wheel_ += 1;
             pending_pulse_mask_ |= InputBitMask(InputBit::kUp);
         } else {
@@ -140,9 +214,15 @@ void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
     std::scoped_lock lock(mutex_);
     int32_t vx = 0;
     int32_t vy = 0;
-    curs_in_ = ProjectToVirtual(phys_x, phys_y, vx, vy);
-    curs_x_ = vx;
-    curs_y_ = vy;
+    const bool inside = ProjectToVirtual(phys_x, phys_y, vx, vy);
+    live_in_ = inside;
+    live_vx_ = vx;
+    live_vy_ = vy;
+    if (!drag_start_pending_) {
+        curs_in_ = inside;
+        curs_x_ = vx;
+        curs_y_ = vy;
+    }
 
     if (long_press_active_) {
         held_mask_ &= ~InputBitMask(InputBit::kCtrl);
@@ -158,6 +238,7 @@ void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
             }
             primary_down_ = false;
             primary_id_ = -1;
+            second_id_ = -1;
             two_finger_seen_ = false;
             two_finger_moved_ = false;
         }
@@ -165,6 +246,19 @@ void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
     }
 
     if (primary_down_ && pointer_id == primary_id_) {
+        if (lmb_drag_active_) {
+            if (drag_start_pending_) {
+                // Ensure the press frame at down_vx_ and drag move to live_vx_ run before release.
+                drag_release_pending_ = true;
+            } else {
+                held_mask_ &= ~InputBitMask(InputBit::kMouseLeft);
+                lmb_drag_active_ = false;
+            }
+            primary_down_ = false;
+            primary_id_ = -1;
+            swipe_up_active_ = false;
+            return;
+        }
         const bool is_tap =
             !moved_beyond_slop_ && !swipe_consumed_ && (time_ms - down_time_ms_) < kLongPressMs;
         if (is_tap) {
@@ -176,6 +270,7 @@ void InputBackend::OnTouchUp(int32_t pointer_id, float phys_x, float phys_y,
         }
         primary_down_ = false;
         primary_id_ = -1;
+        swipe_up_active_ = false;
     }
 }
 
@@ -185,11 +280,19 @@ void InputBackend::OnTouchCancel() noexcept {
         held_mask_ &= ~InputBitMask(InputBit::kCtrl);
         long_press_active_ = false;
     }
+    if (lmb_drag_active_) {
+        held_mask_ &= ~InputBitMask(InputBit::kMouseLeft);
+        lmb_drag_active_ = false;
+    }
     primary_down_ = false;
     primary_id_ = -1;
+    second_id_ = -1;
     two_finger_seen_ = false;
     two_finger_moved_ = false;
     swipe_consumed_ = false;
+    swipe_up_active_ = false;
+    drag_start_pending_ = false;
+    drag_release_pending_ = false;
     pending_tap_click_ = false;
     hover_frames_at_touch_ = 0;
 }
@@ -271,24 +374,36 @@ void InputBackend::EndFrame() noexcept {
     frame_up_ = 0;
     frame_repeat_ = 0;
     frame_wheel_ = 0;
+    if (drag_start_pending_) {
+        drag_start_pending_ = false;
+        curs_in_ = live_in_;
+        curs_x_ = live_vx_;
+        curs_y_ = live_vy_;
+    } else if (drag_release_pending_) {
+        drag_release_pending_ = false;
+        held_mask_ &= ~InputBitMask(InputBit::kMouseLeft);
+        lmb_drag_active_ = false;
+    }
 }
 
 bool InputBackend::HasPendingInput() const noexcept {
     std::scoped_lock lock(mutex_);
     return pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0 ||
-           prev_state_mask_ != 0 || pending_tap_click_ ||
+           prev_state_mask_ != 0 || pending_tap_click_ || drag_start_pending_ ||
+           drag_release_pending_ ||
            (primary_down_ && hover_frames_at_touch_ < kTapHoverSettleFrames);
 }
 
 int32_t InputBackend::NextWakeupMs(int64_t now_ms) const noexcept {
     std::scoped_lock lock(mutex_);
     if (pending_pulse_mask_ != 0 || pending_wheel_ != 0 || held_mask_ != 0 ||
-        prev_state_mask_ != 0 || pending_tap_click_ ||
+        prev_state_mask_ != 0 || pending_tap_click_ || drag_start_pending_ ||
+        drag_release_pending_ ||
         (primary_down_ && hover_frames_at_touch_ < kTapHoverSettleFrames)) {
         return 0;
     }
     if (primary_down_ && !moved_beyond_slop_ && !swipe_consumed_ && !two_finger_seen_ &&
-        !long_press_active_) {
+        !long_press_active_ && !lmb_drag_active_) {
         const int64_t remaining = (down_time_ms_ + kLongPressMs) - now_ms;
         return static_cast<int32_t>(std::max<int64_t>(remaining, 1));
     }

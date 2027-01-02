@@ -419,6 +419,7 @@ class SceneState final : public IRenderBackend {
     }
 
     void DetachFromParent(int32_t prim_id);
+    void ApplyAnimFrame(Primitive& target, int32_t src_prim_id) noexcept;
     [[nodiscard]] bool IsAncestor(int32_t candidate_ancestor, int32_t node_id) const noexcept;
     void EmitPrimRecursive(int32_t prim_id, float parent_x, float parent_y, float parent_alpha,
                            int depth, std::vector<RenderCommand>& out) const;
