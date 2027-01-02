@@ -160,7 +160,8 @@ struct NativeRuntime {
     JniVideoBridge jni_video;
     ALooper* main_looper = nullptr;
     std::atomic<bool> wake_requested{true};
-    std::atomic<bool> swappy_destroyed_once{false};
+    std::atomic<bool> swappy_ever_initialized{false};
+    std::atomic<uint64_t> active_session_id{0};
     int32_t mounted_pack_count = 0;
     bool assets_bootstrapped = false;
     std::string hcb_asset_path = "patch/WhiteEternity.hcb";
@@ -262,9 +263,12 @@ struct EglDisplayState {
         if (allow_swappy && !swappy_initialized) {
             JNIEnv* env = nullptr;
             if (app->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env != nullptr) {
-                if (SwappyGL_init(env, app->activity->javaGameActivity) && SwappyGL_isEnabled()) {
-                    SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS);
-                    swappy_initialized = true;
+                if (!GetRuntime().swappy_ever_initialized.exchange(true)) {
+                    if (SwappyGL_init(env, app->activity->javaGameActivity) &&
+                        SwappyGL_isEnabled()) {
+                        SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS);
+                        swappy_initialized = true;
+                    }
                 }
             }
         }
@@ -307,7 +311,6 @@ struct EglDisplayState {
             SwappyGL_setWindow(nullptr);
             SwappyGL_destroy();
             swappy_initialized = false;
-            GetRuntime().swappy_destroyed_once.store(true);
         }
         if (display != EGL_NO_DISPLAY) {
             eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -329,6 +332,7 @@ struct EglDisplayState {
 };
 
 struct AppLoopContext {
+    uint64_t session_id = 0;
     EglDisplayState egl;
     we::GlesRenderer renderer;
     uint32_t video_oes_tex = 0;
@@ -426,7 +430,10 @@ void CreateVideoOesTexture(AppLoopContext& ctx) {
 
 void DestroyVideoOesTexture(AppLoopContext& ctx) {
     if (ctx.video_oes_tex != 0) {
-        GetRuntime().jni_video.BindTexture(0);
+        auto& rt = GetRuntime();
+        if (rt.active_session_id.load() == ctx.session_id) {
+            rt.jni_video.BindTexture(0);
+        }
         if (ctx.egl.HasCurrentContext()) {
             const GLuint tex = ctx.video_oes_tex;
             glDeleteTextures(1, &tex);
@@ -538,16 +545,20 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
         return;
     }
     auto& rt = GetRuntime();
+    const bool is_owner = (rt.active_session_id.load() == ctx->session_id);
     switch (cmd) {
         case APP_CMD_INIT_WINDOW: {
+            if (!is_owner) {
+                break;
+            }
             bool context_created = false;
-            const bool allow_swappy = !rt.swappy_destroyed_once.load();
+            const bool allow_swappy = !rt.swappy_ever_initialized.load();
             if (ctx->egl.AttachWindow(app, allow_swappy, context_created)) {
                 ctx->has_window = true;
                 ctx->first_frame_drawn = false;
                 if (context_created || !ctx->renderer.IsReady()) {
                     if (ctx->video_oes_tex != 0) {
-                        GetRuntime().jni_video.BindTexture(0);
+                        rt.jni_video.BindTexture(0);
                         ctx->video_oes_tex = 0;
                     }
                     ctx->renderer.OnSurfaceDestroyed();
@@ -574,33 +585,43 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
             break;
         }
         case APP_CMD_TERM_WINDOW:
-            rt.engine.SetThumbnailCallback(nullptr);
+            if (is_owner) {
+                rt.engine.SetThumbnailCallback(nullptr);
+            }
             ctx->has_window = false;
             ctx->egl.ReleaseSurface();
             break;
         case APP_CMD_RESUME:
             ctx->resumed = true;
             ctx->just_resumed = true;
-            if (!rt.oboe_driver.IsRunning()) {
-                (void)rt.oboe_driver.Start();
-            } else {
-                rt.oboe_driver.Resume();
+            if (is_owner) {
+                if (!rt.oboe_driver.IsRunning()) {
+                    (void)rt.oboe_driver.Start();
+                } else {
+                    rt.oboe_driver.Resume();
+                }
+                rt.wake_requested.store(true);
             }
-            rt.wake_requested.store(true);
             break;
         case APP_CMD_LOST_FOCUS:
-            rt.engine.Input().OnTouchCancel();
+            if (is_owner) {
+                rt.engine.Input().OnTouchCancel();
+            }
             break;
         case APP_CMD_PAUSE:
             ctx->resumed = false;
-            rt.engine.Input().OnTouchCancel();
-            rt.oboe_driver.Pause();
-            if (rt.engine.Vm() != nullptr) {
-                (void)rt.engine.Vm()->FlushGlobalSave();
+            if (is_owner) {
+                rt.engine.Input().OnTouchCancel();
+                rt.oboe_driver.Pause();
+                if (rt.engine.Vm() != nullptr) {
+                    (void)rt.engine.Vm()->FlushGlobalSave();
+                }
             }
             break;
         case APP_CMD_LOW_MEMORY:
-            rt.engine.Scene().TrimMemory(64ULL * 1024 * 1024);
+            if (is_owner) {
+                rt.engine.Scene().TrimMemory(64ULL * 1024 * 1024);
+            }
             if (ctx->has_window) {
                 ctx->renderer.TrimVram(64ULL * 1024 * 1024);
             }
@@ -610,14 +631,18 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
                 eglQuerySurface(ctx->egl.display, ctx->egl.surface, EGL_WIDTH, &ctx->egl.width);
                 eglQuerySurface(ctx->egl.display, ctx->egl.surface, EGL_HEIGHT, &ctx->egl.height);
                 ctx->renderer.OnSurfaceChanged(ctx->egl.width, ctx->egl.height);
-                rt.engine.Input().SetSurfaceSize(ctx->egl.width, ctx->egl.height);
-                rt.wake_requested.store(true);
+                if (is_owner) {
+                    rt.engine.Input().SetSurfaceSize(ctx->egl.width, ctx->egl.height);
+                    rt.wake_requested.store(true);
+                }
             }
             break;
         case APP_CMD_DESTROY:
             ctx->running = false;
-            rt.engine.Shutdown();
-            rt.oboe_driver.Stop();
+            if (is_owner) {
+                rt.engine.Shutdown();
+                rt.oboe_driver.Stop();
+            }
             break;
         default:
             break;
@@ -756,12 +781,14 @@ Java_com_whiteeternity_game_MainActivity_nativeOnBackPressed(JNIEnv* /*env*/, jo
 
 void android_main(android_app* app) {
     auto& rt = GetRuntime();
+    const uint64_t my_session = ++rt.active_session_id;
     {
         std::scoped_lock lock(rt.mutex);
         rt.main_looper = app->looper;
     }
 
     AppLoopContext ctx;
+    ctx.session_id = my_session;
     app->userData = &ctx;
     app->onAppCmd = HandleAppCmd;
 
@@ -811,7 +838,8 @@ void android_main(android_app* app) {
             timeout_ms = 0;
         }
 
-        if (!ctx.running || exited_by_game || !ctx.has_window || !ctx.resumed) {
+        if (!ctx.running || exited_by_game || !ctx.has_window || !ctx.resumed ||
+            rt.active_session_id.load() != my_session) {
             continue;
         }
 
@@ -838,6 +866,11 @@ void android_main(android_app* app) {
             }
             rt.oboe_driver.Pause();
             rt.engine.Video().MovieStop();
+            // Reset engine state BEFORE GameActivity_finish() so an immediate same-process
+            // warm relaunch on HyperOS boots fresh instead of seeing stale HasExitRequested().
+            rt.engine.SetThumbnailCallback(nullptr);
+            rt.engine.ResetGame();
+            rt.assets_bootstrapped = false;
             __android_log_print(
                 ANDROID_LOG_INFO, kLogTag,
                 "Game requested clean exit; waiting for Activity lifecycle teardown");
@@ -866,16 +899,20 @@ void android_main(android_app* app) {
     DestroyVideoOesTexture(ctx);
     ctx.renderer.OnSurfaceDestroyed();
     ctx.egl.Shutdown();
-    if (exited_by_game) {
-        rt.engine.ResetGame();
-        rt.assets_bootstrapped = false;
-    } else {
-        rt.engine.Shutdown();
-    }
-    rt.oboe_driver.Stop();
-    {
-        std::scoped_lock lock(rt.mutex);
-        rt.main_looper = nullptr;
+    if (rt.active_session_id.load() == my_session) {
+        if (exited_by_game) {
+            rt.engine.ResetGame();
+            rt.assets_bootstrapped = false;
+        } else {
+            rt.engine.Shutdown();
+        }
+        rt.oboe_driver.Stop();
+        {
+            std::scoped_lock lock(rt.mutex);
+            if (rt.main_looper == app->looper) {
+                rt.main_looper = nullptr;
+            }
+        }
     }
 }
 
