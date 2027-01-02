@@ -160,6 +160,7 @@ struct NativeRuntime {
     JniVideoBridge jni_video;
     ALooper* main_looper = nullptr;
     std::atomic<bool> wake_requested{true};
+    std::atomic<bool> swappy_destroyed_once{false};
     int32_t mounted_pack_count = 0;
     bool assets_bootstrapped = false;
     std::string hcb_asset_path = "patch/WhiteEternity.hcb";
@@ -182,60 +183,112 @@ NativeRuntime& GetRuntime() {
 
 struct EglDisplayState {
     EGLDisplay display = EGL_NO_DISPLAY;
+    EGLConfig config = nullptr;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
     int32_t width = 0;
     int32_t height = 0;
     bool swappy_initialized = false;
 
-    bool Init(android_app* app) {
+    bool HasCurrentContext() const noexcept {
+        return display != EGL_NO_DISPLAY && surface != EGL_NO_SURFACE &&
+               context != EGL_NO_CONTEXT && eglGetCurrentContext() == context;
+    }
+
+    // Attaches (or re-attaches after HOME -> resume) an ANativeWindow to the persistent
+    // EGLDisplay/EGLContext & SwappyGL instance. Sets out_context_created = true when a new
+    // EGLContext was created so the caller initializes GlesRenderer & OES textures.
+    bool AttachWindow(android_app* app, bool allow_swappy, bool& out_context_created) {
+        out_context_created = false;
         if (app->window == nullptr) {
             return false;
         }
-        display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
-            return false;
+        if (display == EGL_NO_DISPLAY) {
+            display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
+                Shutdown();
+                return false;
+            }
+            const EGLint attribs[] = {
+                EGL_RENDERABLE_TYPE,
+                EGL_OPENGL_ES3_BIT,
+                EGL_SURFACE_TYPE,
+                EGL_WINDOW_BIT,
+                EGL_RED_SIZE,
+                8,
+                EGL_GREEN_SIZE,
+                8,
+                EGL_BLUE_SIZE,
+                8,
+                EGL_ALPHA_SIZE,
+                8,
+                EGL_NONE,
+            };
+            EGLint num_configs = 0;
+            if (!eglChooseConfig(display, attribs, &config, 1, &num_configs) || num_configs <= 0) {
+                Shutdown();
+                return false;
+            }
+            const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+            context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs);
+            if (context == EGL_NO_CONTEXT) {
+                Shutdown();
+                return false;
+            }
+            out_context_created = true;
         }
-        const EGLint attribs[] = {
-            EGL_RENDERABLE_TYPE,
-            EGL_OPENGL_ES3_BIT,
-            EGL_SURFACE_TYPE,
-            EGL_WINDOW_BIT,
-            EGL_RED_SIZE,
-            8,
-            EGL_GREEN_SIZE,
-            8,
-            EGL_BLUE_SIZE,
-            8,
-            EGL_ALPHA_SIZE,
-            8,
-            EGL_NONE,
-        };
-        EGLConfig config = nullptr;
-        EGLint num_configs = 0;
-        if (!eglChooseConfig(display, attribs, &config, 1, &num_configs) || num_configs <= 0) {
-            Shutdown();
-            return false;
+
+        if (surface != EGL_NO_SURFACE) {
+            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            eglDestroySurface(display, surface);
+            surface = EGL_NO_SURFACE;
         }
+
         surface = eglCreateWindowSurface(display, config, app->window, nullptr);
-        const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-        context = eglCreateContext(display, config, EGL_NO_CONTEXT, ctx_attribs);
-        if (surface == EGL_NO_SURFACE || context == EGL_NO_CONTEXT ||
-            !eglMakeCurrent(display, surface, surface, context)) {
+        if (surface == EGL_NO_SURFACE || !eglMakeCurrent(display, surface, surface, context)) {
+            // Handle rare EGL_CONTEXT_LOST by rebuilding display/context once cleanly.
+            if (!out_context_created) {
+                Shutdown();
+                return AttachWindow(app, allow_swappy, out_context_created);
+            }
             Shutdown();
             return false;
         }
+
         eglQuerySurface(display, surface, EGL_WIDTH, &width);
         eglQuerySurface(display, surface, EGL_HEIGHT, &height);
+        eglSwapInterval(display, 1);
 
-        JNIEnv* env = nullptr;
-        if (app->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env != nullptr) {
-            if (SwappyGL_init(env, app->activity->javaGameActivity)) {
-                SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS);
-                swappy_initialized = true;
+        if (allow_swappy && !swappy_initialized) {
+            JNIEnv* env = nullptr;
+            if (app->activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env != nullptr) {
+                if (SwappyGL_init(env, app->activity->javaGameActivity) && SwappyGL_isEnabled()) {
+                    SwappyGL_setSwapIntervalNS(SWAPPY_SWAP_60FPS);
+                    swappy_initialized = true;
+                }
             }
         }
+        if (swappy_initialized) {
+            SwappyGL_setWindow(app->window);
+        }
         return true;
+    }
+
+    // Releases only the EGLSurface on APP_CMD_TERM_WINDOW (HOME / app switch), keeping
+    // EGLDisplay, EGLContext, GL textures, and SwappyGL alive so resume is instant & crash-free.
+    void ReleaseSurface() {
+        if (swappy_initialized) {
+            SwappyGL_setWindow(nullptr);
+        }
+        if (display != EGL_NO_DISPLAY) {
+            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            if (surface != EGL_NO_SURFACE) {
+                eglDestroySurface(display, surface);
+                surface = EGL_NO_SURFACE;
+            }
+        }
+        width = 0;
+        height = 0;
     }
 
     void Swap() const {
@@ -251,8 +304,10 @@ struct EglDisplayState {
 
     void Shutdown() {
         if (swappy_initialized) {
+            SwappyGL_setWindow(nullptr);
             SwappyGL_destroy();
             swappy_initialized = false;
+            GetRuntime().swappy_destroyed_once.store(true);
         }
         if (display != EGL_NO_DISPLAY) {
             eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -265,6 +320,7 @@ struct EglDisplayState {
             eglTerminate(display);
         }
         display = EGL_NO_DISPLAY;
+        config = nullptr;
         surface = EGL_NO_SURFACE;
         context = EGL_NO_CONTEXT;
         width = 0;
@@ -371,8 +427,10 @@ void CreateVideoOesTexture(AppLoopContext& ctx) {
 void DestroyVideoOesTexture(AppLoopContext& ctx) {
     if (ctx.video_oes_tex != 0) {
         GetRuntime().jni_video.BindTexture(0);
-        const GLuint tex = ctx.video_oes_tex;
-        glDeleteTextures(1, &tex);
+        if (ctx.egl.HasCurrentContext()) {
+            const GLuint tex = ctx.video_oes_tex;
+            glDeleteTextures(1, &tex);
+        }
         ctx.video_oes_tex = 0;
     }
 }
@@ -481,31 +539,44 @@ void HandleAppCmd(android_app* app, int32_t cmd) {
     }
     auto& rt = GetRuntime();
     switch (cmd) {
-        case APP_CMD_INIT_WINDOW:
-            if (ctx->egl.Init(app)) {
+        case APP_CMD_INIT_WINDOW: {
+            bool context_created = false;
+            const bool allow_swappy = !rt.swappy_destroyed_once.load();
+            if (ctx->egl.AttachWindow(app, allow_swappy, context_created)) {
                 ctx->has_window = true;
                 ctx->first_frame_drawn = false;
-                if (ctx->renderer.OnSurfaceCreated()) {
+                if (context_created || !ctx->renderer.IsReady()) {
+                    if (ctx->video_oes_tex != 0) {
+                        GetRuntime().jni_video.BindTexture(0);
+                        ctx->video_oes_tex = 0;
+                    }
+                    ctx->renderer.OnSurfaceDestroyed();
+                    if (ctx->renderer.OnSurfaceCreated()) {
+                        CreateVideoOesTexture(*ctx);
+                    }
+                }
+                if (ctx->renderer.IsReady()) {
                     ctx->renderer.OnSurfaceChanged(ctx->egl.width, ctx->egl.height);
-                    CreateVideoOesTexture(*ctx);
                 }
                 rt.engine.Input().SetSurfaceSize(ctx->egl.width, ctx->egl.height);
                 rt.engine.SetThumbnailCallback(
                     [ctx](uint32_t w, uint32_t h) { return ctx->renderer.CaptureThumbnail(w, h); });
                 BootstrapGameFromAssets(app);
                 __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                                    "EGL3+Swappy+GlesRenderer ready %dx%d (%s, Oboe %s, packs=%d)",
-                                    ctx->egl.width, ctx->egl.height, we::Engine::VersionString(),
+                                    "EGL3+%s+GlesRenderer ready %dx%d (ctx=%s, %s, Oboe %s, "
+                                    "packs=%d)",
+                                    ctx->egl.swappy_initialized ? "Swappy" : "VSync",
+                                    ctx->egl.width, ctx->egl.height,
+                                    context_created ? "new" : "reused", we::Engine::VersionString(),
                                     oboe::getVersionText(), rt.mounted_pack_count);
                 rt.wake_requested.store(true);
             }
             break;
+        }
         case APP_CMD_TERM_WINDOW:
             rt.engine.SetThumbnailCallback(nullptr);
-            DestroyVideoOesTexture(*ctx);
-            ctx->renderer.OnSurfaceDestroyed();
             ctx->has_window = false;
-            ctx->egl.Shutdown();
+            ctx->egl.ReleaseSurface();
             break;
         case APP_CMD_RESUME:
             ctx->resumed = true;
